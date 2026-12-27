@@ -167,7 +167,7 @@ Open "Toffee (GamePad)" from the Start menu and turn on the GamePad.
   picture is newer.
 - Not supported: the GamePad's headphone jack, camera, microphone and NFC reader.
 - Motion controls work in programs that support DSU, such as Cemu (see
-  [Toffee's guide](https://github.com/Gavwalsh15/toffee_wiiu/blob/main/docs/framework.md)). We have not tried them with this bridge.
+  [Toffee's guide](https://github.com/Gavwalsh15/toffee_wiiu/blob/master/docs/framework.md)). We have not tried them with this bridge.
 - ViGEmBus is no longer developed. It still works on Windows 11.
 
 ## When something is wrong

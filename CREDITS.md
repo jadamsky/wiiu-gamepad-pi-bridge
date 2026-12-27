@@ -18,7 +18,7 @@ These reach us through the projects above:
 | Who | What | License |
 |---|---|---|
 | Jouni Malinen and contributors | [hostapd](https://w1.fi/hostapd/), the access point | BSD-3-Clause |
-| [rolandoislas](https://github.com/rolandoislas), kordariffic, [ywh233](https://github.com/ywh233), [thefloppydriver](https://github.com/thefloppydriver) | Kept libdrc, its hostapd and its x264 alive and improved them; drc names them as its sources | see drc |
+| rolandoislas, kordariffic, [ywh233](https://github.com/ywh233), [thefloppydriver](https://github.com/thefloppydriver) | Kept libdrc, its hostapd and its x264 alive and improved them; drc names them as its sources | see drc |
 | [OpenCMA](https://github.com/opencma) | [drc-x264](https://github.com/opencma/drc-x264), the encoder Toffee uses | GPL-2.0 or later |
 | VideoLAN and the x264 developers | [x264](https://www.videolan.org/developers/x264.html) | GPL-2.0 or later |
 | The Linux kernel developers and Broadcom | brcmfmac, the Wi-Fi driver of the Pi 4 | ISC and GPL-2.0 |
