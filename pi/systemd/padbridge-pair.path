@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-3.0-only
+[Unit]
+Description=Watches for a pairing request from the PC
+
+[Path]
+PathExists=/run/padbridge/pair-request
+
+[Install]
+WantedBy=multi-user.target

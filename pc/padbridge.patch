@@ -1,0 +1,2695 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index ca7a38b..b0f0fef 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -32,7 +32,7 @@ qt_add_library(toffee_core STATIC
+     src/stream/encoder_session.cpp src/stream/encoder_session.h
+     src/stream/bridge_decoder.cpp src/stream/bridge_decoder.h
+     src/stream/bridge_link.cpp src/stream/bridge_link.h
+-    src/stream/capture_model.cpp src/stream/capture_model.h
++    src/stream/capture_model.cpp src/stream/capture_model.h src/stream/capture_steering.h
+     src/stream/protocol.cpp src/stream/protocol.h
+     src/stream/stream_delivery.cpp src/stream/stream_session.cpp
+     src/stream/stream_controller.cpp src/stream/stream_controller.h src/stream/stream_state.h
+@@ -79,6 +79,7 @@ qt_add_qml_module(toffee
+     QML_FILES ${_qml_files}
+     SOURCES src/app/qml_types.h
+         src/app/frontend_controller.cpp src/app/frontend_controller.h
++        src/display/screen_size.cpp src/display/screen_size.h
+         src/display/virtual_display.cpp src/display/virtual_display.h
+         src/firmware/firmware_flasher.cpp src/firmware/firmware_flasher.h
+         src/video/scene_preview.cpp src/video/scene_preview.h
+@@ -94,7 +95,10 @@ target_link_libraries(toffee PRIVATE toffee_core Qt6::Quick Qt6::QuickControls2)
+ toffee_add_windows_resource(toffee "Toffee: stream your PC to a Wii U GamePad" "Toffee.exe")
+ include(cmake/ViGEm.cmake)
+ include(cmake/DisplayDriver.cmake)
+-include(cmake/FirmwareBundle.cmake)
++option(TOFFEE_BUNDLE_FIRMWARE "Include the ESP32-C5 firmware; a Raspberry Pi bridge does not need it" ON)
++if(TOFFEE_BUNDLE_FIRMWARE)
++    include(cmake/FirmwareBundle.cmake)
++endif()
+ 
+ qt_add_executable(toffee-cli src/cli/main.cpp src/cli/profile.cpp)
+ target_compile_options(toffee-cli PRIVATE ${TOFFEE_WARNINGS})
+diff --git a/README.md b/README.md
+index 58cecf2..75ced7b 100644
+--- a/README.md
++++ b/README.md
+@@ -1,5 +1,8 @@
+ # Toffee
+ 
++> **Changed copy.** Changed in December 2026 to work with a Raspberry Pi 4 as the bridge, over the network. The original
++> is at <https://github.com/Gavwalsh15/toffee_wiiu>; please do not report problems with this copy there.
++
+ Stream your PC to a Wii U GamePad.
+ 
+ [![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/H7G22878U4)
+diff --git a/build.ps1 b/build.ps1
+index 7cf73ab..5cbe58e 100644
+--- a/build.ps1
++++ b/build.ps1
+@@ -6,6 +6,8 @@ param(
+     [switch] $AppDiagnostics,
+     [switch] $Fresh,
+     [switch] $RebuildFirmware,
++    # Leave out the ESP32-C5 firmware (for use with a Raspberry Pi bridge only).
++    [switch] $NoFirmware,
+     [switch] $QmlLint,
+     # Run the host tests (tests/) after the build.
+     [switch] $Test,
+@@ -45,7 +47,7 @@ if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+     & (Join-Path $root 'tools\fetch-nasm.ps1')
+ }
+ 
+-if ($RebuildFirmware -or -not (Test-Path (Join-Path $root 'build\firmware-app\manifest.json'))) {
++if (-not $NoFirmware -and ($RebuildFirmware -or -not (Test-Path (Join-Path $root 'build\firmware-app\manifest.json')))) {
+     # The ESP-IDF build puts its tools first on PATH, and their DLLs crash Qt's qmlimportscanner.
+     $path = $env:PATH
+     & (Join-Path $root 'tools\package-firmware.ps1')
+@@ -62,11 +64,16 @@ $configureArguments += @(
+     "-DVERBOSE_LOGGING=$(if ($VerboseLogging) { 'ON' } else { 'OFF' })",
+     "-DTOFFEE_APP_DIAGNOSTICS=$(if ($AppDiagnostics -or $Configuration -eq 'Debug') { 'ON' } else { 'OFF' })",
+     "-DTOFFEE_VERSION=$Version",
++    "-DTOFFEE_BUNDLE_FIRMWARE=$(if ($NoFirmware) { 'OFF' } else { 'ON' })",
+     "-DCMAKE_CXX_COMPILER=$($CxxCompiler -replace '\\', '/')",
+     "-DCMAKE_C_COMPILER=$((Join-Path (Split-Path -Parent $CxxCompiler) 'gcc.exe') -replace '\\', '/')",
+     "-DCMAKE_PREFIX_PATH=$($QtPrefixPath -replace '\\', '/')"
+ )
+ 
++# Some CMake builds come without a certificate list and cannot download anything; lend them Git's.
++$certificates = Join-Path $env:ProgramFiles 'Git\mingw64\etc\ssl\certs\ca-bundle.crt'
++if (Test-Path $certificates) { $configureArguments += "-DCMAKE_TLS_CAINFO=$($certificates -replace '\\', '/')" }
++
+ if (Get-Command ccache -ErrorAction SilentlyContinue) {
+     $configureArguments += @('-DCMAKE_C_COMPILER_LAUNCHER=ccache', '-DCMAKE_CXX_COMPILER_LAUNCHER=ccache')
+ } else {
+diff --git a/cmake/Version.cmake b/cmake/Version.cmake
+index 2a853fa..35cf1b9 100644
+--- a/cmake/Version.cmake
++++ b/cmake/Version.cmake
+@@ -3,6 +3,9 @@ message(STATUS "Toffee version ${TOFFEE_VERSION_STRING}")
+ set(TOFFEE_GENERATED_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
+ configure_file(src/app/config.h.in "${TOFFEE_GENERATED_DIR}/app/config.h" @ONLY)
+ 
++# windres cannot handle spaces in include folders (C:/Wii U Gamepad/...), and our resources need none.
++set(CMAKE_RC_COMPILE_OBJECT "<CMAKE_RC_COMPILER> -O coff <DEFINES> <FLAGS> <SOURCE> <OBJECT>")
++
+ function(toffee_add_windows_resource target description file_name)
+     set(TOFFEE_RC_DESCRIPTION "${description}")
+     set(TOFFEE_RC_FILE_NAME "${file_name}")
+diff --git a/src/app/application.cpp b/src/app/application.cpp
+index 9a5b78b..8085e88 100644
+--- a/src/app/application.cpp
++++ b/src/app/application.cpp
+@@ -13,6 +13,43 @@
+ #include <windows.h>
+ #include <shellapi.h>
+ 
++namespace {
++// Two copies would fight over the bridge, and one started with Windows is easily forgotten. So a
++// second start only shows the window of the first.
++bool showRunningCopy()
++{
++    CreateMutexW(nullptr, FALSE, L"Local\\ToffeeWindow"); // Windows closes it when the program ends
++    if (GetLastError() != ERROR_ALREADY_EXISTS)
++        return false;
++    EnumWindows(
++        [](HWND window, LPARAM) -> BOOL {
++            const auto program = [](DWORD id) {
++                wchar_t path[MAX_PATH] = L"";
++                DWORD size = MAX_PATH;
++                if (const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, id))
++                {
++                    QueryFullProcessImageNameW(process, 0, path, &size);
++                    CloseHandle(process);
++                }
++                return QString::fromWCharArray(path);
++            };
++            wchar_t title[16] = L"";
++            GetWindowTextW(window, title, 16);
++            DWORD id = 0;
++            GetWindowThreadProcessId(window, &id);
++            if (!IsWindowVisible(window) || wcscmp(title, L"Toffee") != 0 ||
++                program(id).compare(program(GetCurrentProcessId()), Qt::CaseInsensitive) != 0)
++                return TRUE;
++            if (IsIconic(window))
++                ShowWindowAsync(window, SW_RESTORE);
++            SetForegroundWindow(window);
++            return FALSE;
++        },
++        0);
++    return true;
++}
++} // namespace
++
+ namespace app {
+ int run(int argc, char** argv)
+ {
+@@ -25,6 +62,8 @@ int run(int argc, char** argv)
+         if (install)
+             return result;
+     }
++    if (showRunningCopy())
++        return 0;
+     QSurfaceFormat format = QSurfaceFormat::defaultFormat();
+     format.setSwapInterval(0);
+     QSurfaceFormat::setDefaultFormat(format);
+diff --git a/src/app/frontend_controller.cpp b/src/app/frontend_controller.cpp
+index c418aef..6a63616 100644
+--- a/src/app/frontend_controller.cpp
++++ b/src/app/frontend_controller.cpp
+@@ -1,8 +1,17 @@
+ #include "app/frontend_controller.h"
+ #include "transport/device_transport.h"
++#include <limits>
+ 
+ FrontendController::FrontendController(QObject* parent) : QObject(parent) { refreshPorts(); }
+ 
++void FrontendController::setNetworkBridge(const QString& address)
++{
++    if (address.trimmed() == networkBridge_)
++        return;
++    networkBridge_ = address.trimmed();
++    refreshPorts();
++}
++
+ void FrontendController::refreshPorts()
+ {
+     auto available = QSerialPortInfo::availablePorts();
+@@ -11,6 +20,13 @@ void FrontendController::refreshPorts()
+     });
+     QVariantList ports;
+     int best = -1, bestScore = 0;
++    if (!networkBridge_.isEmpty())
++    {
++        ports.append(QVariantMap{{"name", "tcp:" + networkBridge_},
++                                 {"label", "Raspberry Pi  ·  " + networkBridge_}});
++        best = 0;
++        bestScore = std::numeric_limits<int>::max();
++    }
+     for (const auto& port : available)
+     {
+         const auto description = port.description();
+diff --git a/src/app/frontend_controller.h b/src/app/frontend_controller.h
+index 987fe33..7618c2f 100644
+--- a/src/app/frontend_controller.h
++++ b/src/app/frontend_controller.h
+@@ -9,15 +9,20 @@ class FrontendController : public QObject {
+     QML_ELEMENT
+     Q_PROPERTY(QVariantList ports READ ports NOTIFY portsChanged)
+     Q_PROPERTY(int suggestedPort READ suggestedPort NOTIFY portsChanged)
++    // A padbridge on the network, as address or address:port. It is listed first when set.
++    Q_PROPERTY(QString networkBridge READ networkBridge WRITE setNetworkBridge NOTIFY portsChanged)
+   public:
+     explicit FrontendController(QObject* parent = nullptr);
+     QVariantList ports() const { return ports_; }
+     int suggestedPort() const { return suggested_; }
++    QString networkBridge() const { return networkBridge_; }
++    void setNetworkBridge(const QString& address);
+     Q_INVOKABLE void refreshPorts();
+   signals:
+     void portsChanged();
+ 
+   private:
+     QVariantList ports_;
++    QString networkBridge_;
+     int suggested_ = -1;
+ };
+diff --git a/src/audio/audio_capture.cpp b/src/audio/audio_capture.cpp
+index 3c57884..d01dbf3 100644
+--- a/src/audio/audio_capture.cpp
++++ b/src/audio/audio_capture.cpp
+@@ -1,4 +1,5 @@
+ #include "audio_capture.h"
++#include <thread>
+ #include "common/com_ptr.h"
+ #include <chrono>
+ #include <cmath>
+@@ -86,7 +87,7 @@ void AudioCapture::start()
+     if (thread_.joinable())
+         return;
+     stop_ = false;
+-    thread_ = std::thread([this] { run(); });
++    thread_ = WorkerThread([this] { run(); });
+ }
+ 
+ void AudioCapture::stop()
+diff --git a/src/audio/audio_capture.h b/src/audio/audio_capture.h
+index e3693f0..55517d9 100644
+--- a/src/audio/audio_capture.h
++++ b/src/audio/audio_capture.h
+@@ -6,7 +6,7 @@
+ #include <QVariantList>
+ #include <algorithm>
+ #include <atomic>
+-#include <thread>
++#include "common/worker_thread.h"
+ 
+ class AudioCapture : public QObject {
+     Q_OBJECT
+@@ -26,7 +26,7 @@ class AudioCapture : public QObject {
+ 
+   private:
+     void run();
+-    std::thread thread_;
++    WorkerThread thread_;
+     std::atomic_bool stop_{false};
+     std::atomic<float> gain_{1.0f};
+     QString deviceId_;
+diff --git a/src/cli/main.cpp b/src/cli/main.cpp
+index f279b50..eedf8eb 100644
+--- a/src/cli/main.cpp
++++ b/src/cli/main.cpp
+@@ -207,6 +207,7 @@ QList<QCommandLineOption> sessionOptions(bool streaming)
+         options
+             << QCommandLineOption{"display", "Display to stream: index or part of its name", "display"}
+             << QCommandLineOption{"window", "Window to stream: part of its title", "title"}
++            << QCommandLineOption{"test-scene", "Stream a moving test picture instead"}
+             << QCommandLineOption{"no-audio", "Do not send PC audio"}
+             << QCommandLineOption{"audio-gain", "Audio volume boost, 0.5 to 4 (default 2)", "gain", "2"}
+             << QCommandLineOption{"audio-device",
+@@ -353,7 +354,8 @@ int runSession(QGuiApplication& app, const QStringList& arguments, const QString
+             err() << "Choose one of --display and --window" << Qt::endl;
+             return Usage;
+         }
+-        if (window.isEmpty() && display.isEmpty())
++        const bool testScene = parser.isSet("test-scene");
++        if (window.isEmpty() && display.isEmpty() && !testScene)
+             display = "0";
+         stream.setAudioEnabled(!parser.isSet("no-audio"));
+         stream.setAudioGain(parser.value("audio-gain").toDouble());
+@@ -385,7 +387,9 @@ int runSession(QGuiApplication& app, const QStringList& arguments, const QString
+         stream.input()->setTouchAsMouse(parser.isSet("touch-mouse"));
+         stream.input()->setXboxLayout(parser.isSet("xbox-layout"));
+         stream.input()->setVirtualPad(parser.isSet("virtual-pad"));
+-        if (!window.isEmpty())
++        if (testScene)
++            stream.setSceneMode(video::Scene::Interactive);
++        else if (!window.isEmpty())
+             stream.setSceneMode(video::Scene::WindowCapture);
+         else if (!selectSource(stream, video::Scene::DisplayCapture, display))
+         {
+@@ -401,6 +405,7 @@ int runSession(QGuiApplication& app, const QStringList& arguments, const QString
+     SetConsoleCtrlHandler(onInterrupt, TRUE);
+     int result = Ok;
+     bool started = false, waitedForWindow = false, sawReady = false;
++    bool windowChosen = window.isEmpty(); // listing the windows already selects the frontmost one
+     int shownPairing = -1;
+     QObject::connect(&stream, &StreamController::audioNotice, &app, [&](const QString& message) {
+         emitEvent(json, "audio", message);
+@@ -420,7 +425,7 @@ int runSession(QGuiApplication& app, const QStringList& arguments, const QString
+         }
+         if (!streaming)
+             return;
+-        if (!window.isEmpty() && !started && stream.captureTarget() < 0)
++        if (!windowChosen)
+         {
+             if (!selectSource(stream, video::Scene::WindowCapture, window))
+             {
+@@ -436,6 +441,7 @@ int runSession(QGuiApplication& app, const QStringList& arguments, const QString
+                 }
+                 return;
+             }
++            windowChosen = true;
+         }
+         if (!started && stream.ready() && stream.sourceReady() && stream.captureError().isEmpty())
+         {
+diff --git a/src/common/realtime.h b/src/common/realtime.h
+new file mode 100644
+index 0000000..9342df9
+--- /dev/null
++++ b/src/common/realtime.h
+@@ -0,0 +1,102 @@
++#pragma once
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#include <algorithm>
++#include <chrono>
++#include <cstdint>
++#include <vector>
++
++// While a game fills the screen, Toffee and its encoder are background programs to Windows, which
++// then rounds their timers to 15.6 ms, saves power on them and prefers the slow cores. All three
++// would ruin the picture timing.
++namespace realtime {
++inline void keepFast(HANDLE process)
++{
++    PROCESS_POWER_THROTTLING_STATE state{};
++    state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
++    constexpr ULONG ExecutionSpeed = 0x1, IgnoreTimerResolution = 0x4; // the second needs Windows 11
++    state.ControlMask = ExecutionSpeed | IgnoreTimerResolution;
++    if (!SetProcessInformation(process, ProcessPowerThrottling, &state, sizeof(state)))
++    {
++        state.ControlMask = ExecutionSpeed;
++        SetProcessInformation(process, ProcessPowerThrottling, &state, sizeof(state));
++    }
++    SetPriorityClass(process, HIGH_PRIORITY_CLASS);
++
++    // On processors with two kinds of core, prefer the fast ones. This is a preference, not a limit.
++    // MinGW's headers do not declare these two.
++    using Query = BOOL(WINAPI*)(PSYSTEM_CPU_SET_INFORMATION, ULONG, PULONG, HANDLE, ULONG);
++    using Prefer = BOOL(WINAPI*)(HANDLE, const ULONG*, ULONG);
++    const HMODULE kernel = GetModuleHandleW(L"kernel32.dll");
++    const auto query = reinterpret_cast<Query>(
++        reinterpret_cast<void*>(GetProcAddress(kernel, "GetSystemCpuSetInformation")));
++    const auto prefer = reinterpret_cast<Prefer>(
++        reinterpret_cast<void*>(GetProcAddress(kernel, "SetProcessDefaultCpuSets")));
++    if (!query || !prefer)
++        return;
++    ULONG size = 0;
++    query(nullptr, 0, &size, process, 0);
++    std::vector<unsigned char> buffer(size);
++    if (!size || !query(reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(buffer.data()), size, &size,
++                        process, 0))
++        return;
++    std::vector<ULONG> fast;
++    int fastest = -1;
++    bool mixed = false;
++    for (ULONG at = 0; at < size;)
++    {
++        const auto* entry = reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(buffer.data() + at);
++        at += entry->Size;
++        if (entry->Type != CpuSetInformation)
++            continue;
++        const int speed = entry->CpuSet.EfficiencyClass;
++        mixed |= fastest >= 0 && speed != fastest;
++        if (speed > fastest)
++            fast.clear();
++        fastest = std::max(fastest, speed);
++        if (speed == fastest)
++            fast.push_back(entry->CpuSet.Id);
++    }
++    if (mixed)
++        prefer(process, fast.data(), ULONG(fast.size()));
++}
++
++// Sleeps to within some microseconds, which neither Sleep nor Qt's timers can do. Windows wakes a
++// thread up to about 1 ms late, so the last bit is spent waiting awake.
++class PreciseSleeper {
++  public:
++    PreciseSleeper()
++        : timer_(CreateWaitableTimerExW(nullptr, nullptr, 0x2 /* high resolution */, TIMER_ALL_ACCESS))
++    {
++    }
++    ~PreciseSleeper()
++    {
++        if (timer_)
++            CloseHandle(timer_);
++    }
++    PreciseSleeper(const PreciseSleeper&) = delete;
++    PreciseSleeper& operator=(const PreciseSleeper&) = delete;
++    void sleep(std::int64_t us)
++    {
++        using Clock = std::chrono::steady_clock;
++        const auto until = Clock::now() + std::chrono::microseconds(us);
++        constexpr std::int64_t AwakeUs = 1200;
++        if (us > AwakeUs)
++        {
++            LARGE_INTEGER due;
++            due.QuadPart = -(us - AwakeUs) * 10;
++            if (timer_ && SetWaitableTimer(timer_, &due, 0, nullptr, nullptr, FALSE))
++                WaitForSingleObject(timer_, DWORD(us / 1000 + 20));
++            else
++                Sleep(DWORD((us - AwakeUs) / 1000));
++        }
++        while (Clock::now() < until)
++            YieldProcessor();
++    }
++
++  private:
++    HANDLE timer_;
++};
++} // namespace realtime
+diff --git a/src/common/stay_awake.h b/src/common/stay_awake.h
+new file mode 100644
+index 0000000..a01d7e5
+--- /dev/null
++++ b/src/common/stay_awake.h
+@@ -0,0 +1,45 @@
++#pragma once
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++
++// Windows does not count a game played on the GamePad as activity. After some minutes it would start
++// the screen saver over the game, or switch the display off, and the picture would stutter. This
++// holds both off while the GamePad is in use. Use it from one thread that keeps running.
++class StayAwake {
++  public:
++    ~StayAwake() { set(false); }
++    StayAwake() = default;
++    StayAwake(const StayAwake&) = delete;
++    StayAwake& operator=(const StayAwake&) = delete;
++    void set(bool awake)
++    {
++        if (awake == awake_)
++            return;
++        awake_ = awake;
++        SetThreadExecutionState(awake ? ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
++                                      : ES_CONTINUOUS);
++        if (awake)
++        {
++            // Without SPIF_UPDATEINIFILE the user's own setting stays stored as it is.
++            BOOL on = FALSE;
++            paused_ = SystemParametersInfoW(SPI_GETSCREENSAVEACTIVE, 0, &on, 0) && on &&
++                      SystemParametersInfoW(SPI_SETSCREENSAVEACTIVE, FALSE, nullptr, 0);
++            // It may be on already, or the display off: end that as a touch of the mouse would.
++            INPUT nudge[2]{};
++            nudge[0].type = nudge[1].type = INPUT_MOUSE;
++            nudge[0].mi.dwFlags = nudge[1].mi.dwFlags = MOUSEEVENTF_MOVE;
++            nudge[0].mi.dx = 12;
++            nudge[1].mi.dx = -12;
++            SendInput(2, nudge, sizeof(INPUT));
++        } else if (paused_)
++        {
++            SystemParametersInfoW(SPI_SETSCREENSAVEACTIVE, TRUE, nullptr, 0);
++            paused_ = false;
++        }
++    }
++
++  private:
++    bool awake_ = false, paused_ = false;
++};
+diff --git a/src/common/worker_thread.h b/src/common/worker_thread.h
+new file mode 100644
+index 0000000..eb37d0a
+--- /dev/null
++++ b/src/common/worker_thread.h
+@@ -0,0 +1,26 @@
++#pragma once
++#include <QThread>
++#include <memory>
++#include <utility>
++
++// Stands in for std::thread wherever the thread touches Qt. In a static MinGW build a std::thread
++// frees its thread-local memory before Qt's own per-thread cleanup reads it, so the thread can crash
++// as it ends and whoever joins it waits forever. Qt's own threads clean up in the right order.
++class WorkerThread {
++  public:
++    WorkerThread() = default;
++    template <typename Work> explicit WorkerThread(Work work)
++        : thread_(QThread::create(std::move(work)))
++    {
++        thread_->start();
++    }
++    bool joinable() const { return bool(thread_); }
++    void join()
++    {
++        thread_->wait();
++        thread_.reset();
++    }
++
++  private:
++    std::unique_ptr<QThread> thread_;
++};
+diff --git a/src/display/screen_size.cpp b/src/display/screen_size.cpp
+new file mode 100644
+index 0000000..b288d73
+--- /dev/null
++++ b/src/display/screen_size.cpp
+@@ -0,0 +1,185 @@
++#include "screen_size.h"
++#include "logger/toffee_log.h"
++#include <algorithm>
++#include <optional>
++#include <vector>
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#include <shellapi.h>
++
++namespace {
++constexpr int RestoreAfterMs = 10'000; // a GamePad that loses contact for a moment changes nothing
++constexpr int SteadyMs = 30'000;
++constexpr int MaxAttempts = 3;
++
++// number: ENUM_CURRENT_SETTINGS, ENUM_REGISTRY_SETTINGS (the normal size), or a place in the list.
++std::optional<DEVMODEW> displayMode(DWORD number)
++{
++    DEVMODEW mode{};
++    mode.dmSize = sizeof(mode);
++    if (!EnumDisplaySettingsExW(nullptr, number, &mode, 0))
++        return {};
++    return mode;
++}
++QSize sizeOf(const std::optional<DEVMODEW>& mode)
++{
++    return mode ? QSize(int(mode->dmPelsWidth), int(mode->dmPelsHeight)) : QSize();
++}
++QSize parse(const QString& text)
++{
++    const auto parts = text.split('x');
++    return parts.size() == 2 ? QSize(parts[0].toInt(), parts[1].toInt()) : QSize();
++}
++void report(const char* what, QSize size)
++{
++    logger::info(QString("Screen size: %1 %2x%3")
++                     .arg(what)
++                     .arg(size.width())
++                     .arg(size.height())
++                     .toUtf8()
++                     .constData());
++}
++} // namespace
++
++ScreenSize::ScreenSize(QObject* parent) : QObject(parent)
++{
++    timer_.setInterval(1000);
++    connect(&timer_, &QTimer::timeout, this, &ScreenSize::update);
++}
++ScreenSize::~ScreenSize() { restore(); }
++
++void ScreenSize::setActive(bool value)
++{
++    if (value == active_)
++        return;
++    active_ = value;
++    if (value)
++    {
++        if (applied_.isEmpty())
++        {
++            attempts_ = 0;
++            leaveAlone_ = false;
++        }
++        timer_.start();
++        QMetaObject::invokeMethod(this, &ScreenSize::update, Qt::QueuedConnection);
++    } else
++        inactive_.start();
++    emit changed();
++}
++
++void ScreenSize::setSize(const QString& value)
++{
++    if (value == size_)
++        return;
++    size_ = value;
++    attempts_ = 0;
++    leaveAlone_ = false;
++    if (active_)
++        QMetaObject::invokeMethod(this, &ScreenSize::update, Qt::QueuedConnection);
++    emit changed();
++}
++
++QStringList ScreenSize::choices() const
++{
++    const QSize normal = sizeOf(displayMode(ENUM_REGISTRY_SETTINGS));
++    std::vector<QSize> sizes;
++    for (DWORD i = 0; const auto mode = displayMode(i); ++i)
++    {
++        const QSize size = sizeOf(mode);
++        const double shape = double(size.width()) / std::max(1, size.height());
++        if (shape > 1.76 && shape < 1.79 && size.height() >= 600 && size.height() < normal.height() &&
++            std::find(sizes.begin(), sizes.end(), size) == sizes.end())
++            sizes.push_back(size);
++    }
++    std::sort(sizes.begin(), sizes.end(), [](QSize a, QSize b) { return a.width() < b.width(); });
++    QStringList result;
++    for (const QSize size : sizes)
++        result.append(QString("%1x%2").arg(size.width()).arg(size.height()));
++    return result;
++}
++
++void ScreenSize::update()
++{
++    if (!active_)
++    {
++        if (applied_.isEmpty() || inactive_.elapsed() >= RestoreAfterMs)
++        {
++            restore();
++            timer_.stop();
++        }
++        return;
++    }
++    // Asking Windows for display modes can take a while, and the stream runs in this same thread. This
++    // is quick.
++    const QSize shown(GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
++    if (shown == applied_ && shown == parse(size_))
++    {
++        if (steady_.elapsed() > SteadyMs)
++            attempts_ = 0;
++        return;
++    }
++    const QSize wanted = parse(size_), current = sizeOf(displayMode(ENUM_CURRENT_SETTINGS)),
++                stored = sizeOf(displayMode(ENUM_REGISTRY_SETTINGS));
++    if (wanted.isEmpty())
++        return restore();
++    if (leaveAlone_)
++        return;
++    if (!applied_.isEmpty() && stored != normal_)
++    {
++        // Somebody chose another size in Windows' settings meanwhile. That is the one to keep.
++        report("changed in Windows, leaving it at", stored);
++        applied_ = {};
++        leaveAlone_ = true;
++        return;
++    }
++    if (current == wanted)
++        return;
++    // A game that has the display to itself chose its own size. When it ends, Windows goes back to the
++    // normal size, and this gets its turn again.
++    QUERY_USER_NOTIFICATION_STATE state{};
++    if (SUCCEEDED(SHQueryUserNotificationState(&state)) && state == QUNS_RUNNING_D3D_FULL_SCREEN)
++        return;
++    if (attempts_ >= MaxAttempts || wanted.height() >= stored.height())
++        return;
++    ++attempts_;
++    if (apply(wanted))
++    {
++        normal_ = stored;
++        applied_ = wanted;
++        steady_.start();
++    }
++}
++
++bool ScreenSize::apply(QSize wanted)
++{
++    std::optional<DEVMODEW> best;
++    for (DWORD i = 0; const auto mode = displayMode(i); ++i)
++        if (sizeOf(mode) == wanted && mode->dmBitsPerPel == 32 &&
++            !(mode->dmDisplayFlags & DM_INTERLACED) &&
++            (!best || mode->dmDisplayFrequency > best->dmDisplayFrequency))
++            best = mode;
++    if (!best)
++    {
++        report("this display does not offer", wanted);
++        return false;
++    }
++    best->dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL | DM_DISPLAYFREQUENCY;
++    const LONG result =
++        ChangeDisplaySettingsExW(nullptr, &*best, nullptr, CDS_FULLSCREEN, nullptr);
++    report(result == DISP_CHANGE_SUCCESSFUL ? "now" : "Windows refused", wanted);
++    return result == DISP_CHANGE_SUCCESSFUL;
++}
++
++void ScreenSize::restore()
++{
++    if (applied_.isEmpty())
++        return;
++    if (sizeOf(displayMode(ENUM_CURRENT_SETTINGS)) == applied_)
++    {
++        ChangeDisplaySettingsExW(nullptr, nullptr, nullptr, 0, nullptr);
++        report("back to", sizeOf(displayMode(ENUM_CURRENT_SETTINGS)));
++    }
++    applied_ = {};
++}
+diff --git a/src/display/screen_size.h b/src/display/screen_size.h
+new file mode 100644
+index 0000000..6cb264b
+--- /dev/null
++++ b/src/display/screen_size.h
+@@ -0,0 +1,44 @@
++#pragma once
++#include <QElapsedTimer>
++#include <QObject>
++#include <QSize>
++#include <QStringList>
++#include <QTimer>
++#include <QtQml/qqmlregistration.h>
++
++// Gives the main display a size that is readable on the GamePad while it streams, and the normal one
++// back afterwards.
++//
++// The change is a temporary one: Windows still knows the normal size, and returns to it by itself when
++// this program ends, however it ends.
++class ScreenSize : public QObject {
++    Q_OBJECT
++    QML_ELEMENT
++    Q_PROPERTY(bool active READ active WRITE setActive NOTIFY changed)
++    // Such as "1280x720"; empty leaves the display alone.
++    Q_PROPERTY(QString size READ size WRITE setSize NOTIFY changed)
++    // The sizes with the GamePad's shape that this display offers, smallest first.
++    Q_PROPERTY(QStringList choices READ choices NOTIFY changed)
++  public:
++    explicit ScreenSize(QObject* parent = nullptr);
++    ~ScreenSize() override;
++    bool active() const { return active_; }
++    void setActive(bool value);
++    QString size() const { return size_; }
++    void setSize(const QString& value);
++    QStringList choices() const;
++  signals:
++    void changed();
++
++  private:
++    void update();
++    bool apply(QSize wanted);
++    void restore();
++    QString size_;
++    QSize applied_; // empty while the display has its normal size
++    QSize normal_;  // what Windows had stored when we changed it
++    QTimer timer_;
++    QElapsedTimer inactive_, steady_;
++    int attempts_ = 0;
++    bool active_ = false, leaveAlone_ = false;
++};
+diff --git a/src/inputs/input_controller.cpp b/src/inputs/input_controller.cpp
+index e77618c..fd76cdd 100644
+--- a/src/inputs/input_controller.cpp
++++ b/src/inputs/input_controller.cpp
+@@ -168,6 +168,10 @@ void InputController::expire()
+ {
+     if (active_ && lastReport_.elapsed() > 500)
+         clear();
++    // Long enough for a GamePad that drops out of range for a moment: many games pause, or forget the
++    // controller, when it is unplugged.
++    if (lastReport_.isValid() && lastReport_.elapsed() > 15000)
++        virtualPad_.setPresent(false);
+ }
+ // Where the report keeps what we read: buttons high, middle and low bytes, the four sticks, then
+ // acceleration, rotation and the touch samples.
+@@ -228,6 +232,7 @@ bool InputController::report(quint32 sequence, const QByteArray& report)
+                          (((quint8(report[43]) >> 4) & 7) << 9);
+     touchActive_ = pressure != 0;
+     updateMouse(touchActive_);
++    virtualPad_.setPresent(true);
+     virtualPad_.update(buttons_, axes());
+     sequence_ = sequence;
+     haveSequence_ = true;
+diff --git a/src/inputs/virtual_controller.cpp b/src/inputs/virtual_controller.cpp
+index 28b290c..a056f43 100644
+--- a/src/inputs/virtual_controller.cpp
++++ b/src/inputs/virtual_controller.cpp
+@@ -94,24 +94,59 @@ void VirtualController::connectBus()
+         return setState(result == VIGEM_ERROR_BUS_NOT_FOUND ? State::DriverMissing : State::Failed,
+                         int(result));
+     }
+-    impl->target = vigem_target_x360_alloc();
+-    if (const auto result = vigem_target_add(impl->client, impl->target); !VIGEM_SUCCESS(result))
++    impl_ = std::move(impl);
++    setState(State::Ready);
++    if (present_)
++        plugIn();
++}
++
++void VirtualController::plugIn()
++{
++    if (!impl_ || impl_->target)
++        return;
++    const auto target = vigem_target_x360_alloc();
++    if (const auto result = vigem_target_add(impl_->client, target); !VIGEM_SUCCESS(result))
+     {
+-        vigem_target_free(impl->target);
+-        vigem_disconnect(impl->client);
+-        vigem_free(impl->client);
++        vigem_target_free(target);
++        disconnectBus();
+         return setState(State::Failed, int(result));
+     }
+-    vigem_target_x360_register_notification(impl->client, impl->target, onRumble, this);
+-    impl_ = std::move(impl);
++    impl_->target = target;
++    impl_->sent = false;
++    vigem_target_x360_register_notification(impl_->client, target, onRumble, this);
+     slot_ = -1; // known once the driver reports it
+-    setState(State::Ready);
+     slotWatch_.start(250);
++    emit stateChanged();
++}
++
++void VirtualController::unplug()
++{
++    if (!impl_ || !impl_->target)
++        return;
++    slot_ = -1;
++    slotWatch_.stop();
++    vigem_target_x360_unregister_notification(impl_->target);
++    vigem_target_remove(impl_->client, impl_->target);
++    vigem_target_free(impl_->target);
++    impl_->target = nullptr;
++    emit rumble(0);
++    emit stateChanged();
++}
++
++void VirtualController::setPresent(bool value)
++{
++    if (value == present_)
++        return;
++    present_ = value;
++    if (value)
++        plugIn();
++    else
++        unplug();
+ }
+ 
+ void VirtualController::setSlot(int slot)
+ {
+-    if (!impl_ || slot < 0 || slot > 3 || slot == slot_)
++    if (!impl_ || !impl_->target || slot < 0 || slot > 3 || slot == slot_)
+         return;
+     slot_ = slot;
+     emit stateChanged();
+@@ -121,20 +156,15 @@ void VirtualController::disconnectBus()
+ {
+     if (!impl_)
+         return;
+-    slot_ = -1;
+-    slotWatch_.stop();
+-    vigem_target_x360_unregister_notification(impl_->target);
+-    vigem_target_remove(impl_->client, impl_->target);
+-    vigem_target_free(impl_->target);
++    unplug();
+     vigem_disconnect(impl_->client);
+     vigem_free(impl_->client);
+     impl_.reset();
+-    emit rumble(0);
+ }
+ 
+ void VirtualController::update(quint32 buttons, const QVariantList& axes)
+ {
+-    if (!impl_)
++    if (!impl_ || !impl_->target)
+         return;
+     const auto report = makeReport(buttons, axes, xboxLayout_);
+     if (impl_->sent && memcmp(&report, &impl_->last, sizeof(report)) == 0)
+@@ -148,7 +178,7 @@ VirtualController::VirtualController(QObject* parent) : QObject(parent)
+ {
+     slotWatch_.setInterval(250);
+     connect(&slotWatch_, &QTimer::timeout, this, [this] {
+-        if (!impl_)
++        if (!impl_ || !impl_->target)
+             return slotWatch_.stop();
+         ULONG index = 0;
+         if (VIGEM_SUCCESS(vigem_target_x360_get_user_index(impl_->client, impl_->target, &index)))
+@@ -237,6 +267,8 @@ QString VirtualController::status() const
+     case State::Off:
+         return QStringLiteral("Off");
+     case State::Ready:
++        if (!impl_->target)
++            return QStringLiteral("Ready · Windows gets the controller when the GamePad is on");
+         if (slot_ < 0)
+             return QStringLiteral("Active · Windows sees an Xbox 360 controller");
+         if (slot_ == 0)
+diff --git a/src/inputs/virtual_controller.h b/src/inputs/virtual_controller.h
+index 92e8d86..65202aa 100644
+--- a/src/inputs/virtual_controller.h
++++ b/src/inputs/virtual_controller.h
+@@ -21,6 +21,9 @@ class VirtualController : public QObject {
+     void installDriver();
+     void update(quint32 buttons, const QVariantList& axes);
+     void release();
++    // Windows sees the controller only while a GamePad is there: an idle one would keep the player 1
++    // slot from other controllers.
++    void setPresent(bool value);
+     // The XInput player slot Windows gave the controller, 0 to 3, or -1 until it is known.
+     int slot() const { return slot_; }
+     void setSlot(int slot); // from the driver's notification
+@@ -32,6 +35,8 @@ class VirtualController : public QObject {
+     struct Impl;
+     void connectBus();
+     void disconnectBus();
++    void plugIn();
++    void unplug();
+     void setState(State state, int error = 0);
+     std::unique_ptr<Impl> impl_;
+     State state_ = State::Off;
+@@ -39,5 +44,5 @@ class VirtualController : public QObject {
+     QTimer installWatch_;
+     QTimer slotWatch_;
+     int installChecks_ = 0;
+-    bool enabled_ = false, xboxLayout_ = false;
++    bool enabled_ = false, present_ = false, xboxLayout_ = false;
+ };
+diff --git a/src/logger/session_log.cpp b/src/logger/session_log.cpp
+index a21fcea..7dc1d60 100644
+--- a/src/logger/session_log.cpp
++++ b/src/logger/session_log.cpp
+@@ -13,7 +13,7 @@ bool SessionLog::open()
+         dropped_ = 0;
+         stopping_ = opened_ = started_ = finished_ = false;
+     }
+-    worker_ = std::thread([this] { run(); });
++    worker_ = WorkerThread([this] { run(); });
+     std::unique_lock lock(mutex_);
+     wake_.wait(lock, [this] { return started_; });
+     const bool opened = opened_;
+diff --git a/src/logger/session_log.h b/src/logger/session_log.h
+index fe392d5..f01f491 100644
+--- a/src/logger/session_log.h
++++ b/src/logger/session_log.h
+@@ -3,7 +3,7 @@
+ #include <QString>
+ #include <condition_variable>
+ #include <mutex>
+-#include <thread>
++#include "common/worker_thread.h"
+ 
+ namespace logger {
+ class SessionLog {
+@@ -26,7 +26,7 @@ class SessionLog {
+     QString path_, error_;
+     mutable std::mutex mutex_;
+     std::condition_variable wake_;
+-    std::thread worker_;
++    WorkerThread worker_;
+     QByteArray pending_;
+     quint64 dropped_ = 0;
+     bool stopping_ = false, opened_ = false, started_ = false, finished_ = true;
+diff --git a/src/stream/bridge_link.cpp b/src/stream/bridge_link.cpp
+index 61105a0..ec2cac2 100644
+--- a/src/stream/bridge_link.cpp
++++ b/src/stream/bridge_link.cpp
+@@ -6,6 +6,8 @@ BridgeLink::BridgeLink(const QElapsedTimer& clock, QObject* parent)
+     : QObject(parent), clock_(clock)
+ {
+     connect(&transport_, &DeviceTransport::received, this, &BridgeLink::receive);
++    connect(&transport_, &DeviceTransport::connected, this,
++            [this] { lastReceived_ = helloWaitSince_ = now(); });
+     connect(&transport_, &DeviceTransport::failed, this, [this](const QString& message) {
+         if (isOpen() && !closing_)
+             emit failed(message);
+diff --git a/src/stream/bridge_link.h b/src/stream/bridge_link.h
+index 885ebe1..36a84fd 100644
+--- a/src/stream/bridge_link.h
++++ b/src/stream/bridge_link.h
+@@ -15,6 +15,8 @@ class BridgeLink : public QObject {
+     void close();
+     bool isOpen() const { return transport_.isOpen(); }
+     bool closing() const { return closing_; }
++    bool network() const { return transport_.network(); }
++    bool reachable() const { return transport_.reachable(); }
+     QString portName() const { return transport_.portName(); }
+     QString errorString() const { return transport_.errorString(); }
+ 
+@@ -34,8 +36,11 @@ class BridgeLink : public QObject {
+     const Feedback& feedback() const { return feedback_; }
+     void forget();
+     qint64 quietFor() const { return now() - lastReceived_; }
+-    // -1 once the first HELLO has come.
+-    qint64 waitingForHello() const { return feedback_.hello ? -1 : now() - helloWaitSince_; }
++    // -1 once the first HELLO has come, or while there is nobody to say it.
++    qint64 waitingForHello() const
++    {
++        return feedback_.hello || !reachable() ? -1 : now() - helloWaitSince_;
++    }
+     qint64 lastReceived() const { return lastReceived_; }
+ 
+   signals:
+diff --git a/src/stream/capture_model.cpp b/src/stream/capture_model.cpp
+index cbb14d9..681faf6 100644
+--- a/src/stream/capture_model.cpp
++++ b/src/stream/capture_model.cpp
+@@ -1,5 +1,6 @@
+ #include "capture_model.h"
+ #include "common/monotonic_clock.h"
++#include "common/realtime.h"
+ #include "video/capture_converter.h"
+ #include <QElapsedTimer>
+ 
+@@ -7,12 +8,13 @@ namespace stream {
+ class FramePreparer::Worker : public QObject {
+   public:
+     video::CaptureConverter converter;
++    realtime::PreciseSleeper sleeper;
+ };
+ FramePreparer::FramePreparer(video::CaptureSource& source) : source_(source), worker_(new Worker)
+ {
+     worker_->moveToThread(&thread_);
+     connect(&thread_, &QThread::finished, worker_, &QObject::deleteLater);
+-    thread_.start();
++    thread_.start(QThread::TimeCriticalPriority); // it only works for about 2 ms per picture
+ }
+ FramePreparer::~FramePreparer()
+ {
+@@ -32,6 +34,9 @@ void FramePreparer::request(FrameRequest request, std::function<void(PreparedFra
+                 return;
+             PreparedFrame frame;
+             frame.requestedUs = requestedUs;
++            frame.captureAt = request.captureAt;
++            if (request.captureAt)
++                worker_->sleeper.sleep(request.captureAt - pacing::nowUs());
+             frame.workerStart = pacing::nowUs();
+             frame.prepareAt = request.prepareAt;
+             frame.capture = request.scene.capturing();
+@@ -40,7 +45,10 @@ void FramePreparer::request(FrameRequest request, std::function<void(PreparedFra
+             stages.start();
+             if (frame.capture && !frame.frozen)
+             {
+-                const auto snapshot = source_.snapshot();
++                // If the display is slow to answer, repeat the last picture rather than miss a turn.
++                constexpr int PatienceMs = 12;
++                const auto snapshot =
++                    request.captureAt ? source_.captureNow(PatienceMs) : source_.snapshot();
+                 const auto prepared = worker_->converter.prepare(snapshot.image, snapshot.serial);
+                 frame.image = prepared.image;
+                 frame.pixels = prepared.pixels;
+diff --git a/src/stream/capture_model.h b/src/stream/capture_model.h
+index e87cc23..23a5284 100644
+--- a/src/stream/capture_model.h
++++ b/src/stream/capture_model.h
+@@ -17,6 +17,7 @@ struct FrameRequest {
+     QImage frozenImage;
+     QByteArray frozenPixels;
+     qint64 prepareAt = 0;
++    qint64 captureAt = 0; // pacing::nowUs() time to capture at, or 0 to use the latest picture
+ };
+ struct PreparedFrame {
+     QImage image;
+@@ -24,6 +25,7 @@ struct PreparedFrame {
+     bool capture = false, frozen = false, reused = false;
+     QSize sourceSize;
+     quint64 serial = 0;
++    qint64 captureAt = 0; // when the capture was planned; 0 for "at once"
+     qint64 prepareAt = 0, publishedUs = 0, requestedUs = 0, workerStart = 0, workerDone = 0,
+            sourceUs = 0, convertUs = 0;
+ };
+diff --git a/src/stream/capture_steering.h b/src/stream/capture_steering.h
+new file mode 100644
+index 0000000..30d84b1
+--- /dev/null
++++ b/src/stream/capture_steering.h
+@@ -0,0 +1,85 @@
++#pragma once
++#include "common/video_profile.h"
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <cstdlib>
++
++namespace stream {
++// Times the captures so that each picture reaches the bridge just before the GamePad needs it.
++//
++// The GamePad's radio clock decides when pictures go out, once every period. With every "done", a
++// network bridge says how long that picture had been waiting for its turn. More than the target means
++// the picture was captured too early and is older than it had to be; less means it nearly came too
++// late.
++class CaptureSteering {
++  public:
++    static constexpr std::int64_t Period = toffee::video::FRAME_PERIOD_US;
++    static constexpr std::int64_t MinTarget = 2500, MaxTarget = 9000;
++    static constexpr std::int64_t MissPenalty = 500;
++    static constexpr std::int64_t MaxStep = 500;
++
++    void reset() { *this = {}; }
++    // This picture left this long after its planned capture. A full one takes longer to encode and
++    // send than the others.
++    void sent(std::int64_t sequence, std::int64_t delayUs, bool full)
++    {
++        if (!usualDelay_)
++            usualDelay_ = double(delayUs);
++        const double extra = double(delayUs) - usualDelay_;
++        usualDelay_ += std::clamp(extra, -500.0, 500.0) / 32;
++        sent_[std::size_t(sequence) % sent_.size()] = {sequence, std::int64_t(extra), full};
++    }
++    std::int64_t target() const { return std::int64_t(target_); }
++    // Whether the picture of the last correction() came too late for its turn, or waited behind one.
++    bool missed() const { return missed_; }
++
++    // How much later (or, if negative, earlier) to make the coming captures. newest is the highest
++    // picture number that was already on its way when this answer came.
++    std::int64_t correction(std::int64_t sequence, std::int64_t earlyUs, std::int64_t newest)
++    {
++        ++pictures_;
++        missed_ = false;
++        // After a miss the distance grows. It shrinks again by two thirds a minute.
++        target_ -= (target_ - MinTarget) / PicturesPerMinute;
++        if (sequence <= settledThrough_)
++            return 0; // captured before the last jump: says nothing about the timing after it
++        const auto error = earlyUs - target();
++        const bool missed = missed_ = error > Period / 2; // or it waits behind another picture
++        const auto& sent = sent_[std::size_t(sequence) % sent_.size()];
++        const bool known = sent.sequence == sequence && pictures_ > StartupPictures;
++        const bool slow = known && (sent.full || sent.extraUs > SlowUs);
++
++        // A visible hitch that a bit more distance would have avoided. Not so if the picture was a full
++        // one, if it was too late for any distance to help, or if it only waited behind others, which
++        // costs whole turns. Troubles come in bursts, and count once.
++        const auto turns = (error + Period / 2) / Period;
++        const bool waited = !slow && std::abs(error - turns * Period) < SlowUs;
++        if (known && missed && !sent.full && sent.extraUs <= MaxTarget && !waited &&
++            pictures_ - lastPenalty_ >= PenaltyPause)
++        {
++            target_ = std::min(double(MaxTarget), target_ + MissPenalty);
++            lastPenalty_ = pictures_;
++        }
++        if (slow)
++            return 0; // the rhythm shows in the ordinary pictures after it
++        if (!missed)
++            return std::clamp(error / 8, -MaxStep, MaxStep);
++        // Left alone, every later picture would be that much too old as well, so skip ahead at once.
++        settledThrough_ = newest;
++        return std::min(error, 3 * Period);
++    }
++
++  private:
++    static constexpr std::int64_t StartupPictures = 120, PenaltyPause = 60, PicturesPerMinute = 3600;
++    static constexpr std::int64_t SlowUs = 1500;
++    struct Sent {
++        std::int64_t sequence = -1, extraUs = 0;
++        bool full = false;
++    };
++    std::array<Sent, 16> sent_{};
++    double target_ = MinTarget, usualDelay_ = 0;
++    bool missed_ = false;
++    std::int64_t settledThrough_ = -1, pictures_ = 0, lastPenalty_ = -PenaltyPause;
++};
++} // namespace stream
+diff --git a/src/stream/encoder_session.cpp b/src/stream/encoder_session.cpp
+index c8d3906..0a3bbed 100644
+--- a/src/stream/encoder_session.cpp
++++ b/src/stream/encoder_session.cpp
+@@ -1,5 +1,6 @@
+ #include "encoder_session.h"
+ #include "protocol.h"
++#include "common/realtime.h"
+ #include "common/video_profile.h"
+ #include <QProcessEnvironment>
+ 
+@@ -48,6 +49,13 @@ bool EncoderSession::start(const QString& program, const QStringList& arguments,
+         if (process != process_ || stopping_)
+             return;
+         timeout_.stop();
++        if (HANDLE handle = OpenProcess(PROCESS_SET_INFORMATION | PROCESS_SET_LIMITED_INFORMATION |
++                                            PROCESS_QUERY_LIMITED_INFORMATION,
++                                        FALSE, DWORD(process->processId())))
++        {
++            realtime::keepFast(handle);
++            CloseHandle(handle);
++        }
+         emit started(epoch_);
+     });
+     connect(process, &QProcess::readyReadStandardOutput, this,
+diff --git a/src/stream/protocol.cpp b/src/stream/protocol.cpp
+index 8a3901c..93ed9cf 100644
+--- a/src/stream/protocol.cpp
++++ b/src/stream/protocol.cpp
+@@ -35,6 +35,7 @@ void Feedback::consume(const QByteArray& data)
+     decoder.feed(data.constData(), size_t(data.size()), text_, records);
+     text = QByteArray::fromStdString(text_);
+     inputs.clear();
++    timings.clear();
+     for (const auto& record : records)
+         apply(record);
+ }
+@@ -80,6 +81,8 @@ void Feedback::apply(const BridgeRecord& record)
+         break;
+     case BRIDGE_FRAME_DONE:
+         completed = std::max(completed, qint64(record.sequence));
++        if (payload.size() >= 4)
++            timings.append({record.sequence, qint32(record_get_u32(payload.data()))});
+         completedThrough(completed);
+         break;
+     case BRIDGE_STREAM_READY:
+diff --git a/src/stream/protocol.h b/src/stream/protocol.h
+index bf3e586..881eec7 100644
+--- a/src/stream/protocol.h
++++ b/src/stream/protocol.h
+@@ -72,6 +72,11 @@ struct Feedback : RecoveryPolicy {
+         quint32 sequence;
+         QByteArray bytes;
+     };
++    // How long before its turn a picture reached the bridge. Only network bridges say so.
++    struct FrameTiming {
++        quint32 sequence;
++        qint32 earlyUs;
++    };
+     bool ready = false;
+     int pairingCode = -1;
+     int profile = -1;
+@@ -83,6 +88,7 @@ struct Feedback : RecoveryPolicy {
+     QString incompatible;
+     QByteArray text;
+     QList<InputReport> inputs;
++    QList<FrameTiming> timings;
+     BridgeDecoder decoder;
+     void consume(const QByteArray& data);
+     void beginSession()
+diff --git a/src/stream/stream_controller.cpp b/src/stream/stream_controller.cpp
+index c333032..34108b6 100644
+--- a/src/stream/stream_controller.cpp
++++ b/src/stream/stream_controller.cpp
+@@ -1,12 +1,9 @@
+ #include "stream_controller.h"
++#include "common/realtime.h"
+ #include <QCoreApplication>
+ #include <QDir>
+ #include <QFileInfo>
+ #include <QSaveFile>
+-#ifndef NOMINMAX
+-#define NOMINMAX
+-#endif
+-#include <windows.h>
+ #include <QDateTime>
+ #include <algorithm>
+ StreamController::StreamController(QObject* parent) : QObject(parent), link_(clock_)
+@@ -89,6 +86,7 @@ StreamController::StreamController(QObject* parent) : QObject(parent), link_(clo
+                 fail(message);
+             });
+     connect(qApp, &QCoreApplication::aboutToQuit, this, &StreamController::disconnectDevice);
++    timeBeginPeriod(1);
+     timer_.start();
+ }
+ StreamController::~StreamController()
+@@ -98,6 +96,7 @@ StreamController::~StreamController()
+         link_.drain(2000);
+     closeTransport();
+     log_.close();
++    timeEndPeriod(1);
+ }
+ QString StreamController::encoderPath() const
+ {
+diff --git a/src/stream/stream_controller.h b/src/stream/stream_controller.h
+index f4ec8a0..b0b4082 100644
+--- a/src/stream/stream_controller.h
++++ b/src/stream/stream_controller.h
+@@ -1,15 +1,18 @@
+ #pragma once
++#include "common/stay_awake.h"
+ #include "audio/audio_capture.h"
+ #include "capture_model.h"
+ #include "common/ima_adpcm.h"
+ #include "common/pacing_trace.h"
+ #include "bridge_link.h"
++#include "capture_steering.h"
+ #include "encoder_session.h"
+ #include "inputs/input_controller.h"
+ #include "logger/session_log.h"
+ #include "stream_state.h"
+ #include "stream/protocol.h"
+ #include "video/scene.h"
++#include <array>
+ #include <QElapsedTimer>
+ #include <QMap>
+ #include <QObject>
+@@ -43,6 +46,8 @@ class StreamController : public QObject {
+     Q_PROPERTY(bool ready READ ready NOTIFY changed)
+     Q_PROPERTY(QString pairingCode READ pairingCode NOTIFY changed)
+     Q_PROPERTY(bool streaming READ streaming NOTIFY changed)
++    // Holds off the screen saver and the display's sleep while streaming. For the app's window only.
++    Q_PROPERTY(bool keepAwake MEMBER keepAwake_)
+     Q_PROPERTY(bool busy READ busy NOTIFY changed)
+     Q_PROPERTY(QString status READ status NOTIFY changed)
+     Q_PROPERTY(QString error READ error NOTIFY changed)
+@@ -152,6 +157,7 @@ class StreamController : public QObject {
+     void closeTransport();
+     void updateIdleStatus();
+     void prepareFrame(qint64 now);
++    void encodeFrame(qint64 now);
+     QString metricsLine(quint64 frames, quint64 bytes, qint64 us, double ackMs,
+                         double encodeMs) const;
+     void fail(const QString& message);
+@@ -213,7 +219,21 @@ class StreamController : public QObject {
+            lastTick_ = 0, lastNotify_ = 0;
+     qint64 encoderWriteAt_ = 0;
+     bool submittedIdr_ = false;
++    QByteArray encodedPixels_; // the last picture given to the encoder
++    // Where the time of the last pictures went, for the log line about a late one.
++    struct Course {
++        qint64 sequence = -1, wakeUs = 0, sourceUs = 0, convertUs = 0, handoverUs = 0, encodeUs = 0,
++               stallUs = 0, bytes = 0;
++        int qp = 0;
++        bool idr = false;
++    };
++    std::array<Course, 16> courses_;
++    Course course_; // of the picture in the encoder
++    qint64 plannedCapture_ = 0, stallUs_ = 0;
++    StayAwake awake_;
++    bool keepAwake_ = false;
+     stream::CaptureModel capture_;
+     stream::FramePipeline pipeline_;
++    stream::CaptureSteering steering_;
+     QSize captureSize_;
+ };
+diff --git a/src/stream/stream_delivery.cpp b/src/stream/stream_delivery.cpp
+index 47c4617..75dea7c 100644
+--- a/src/stream/stream_delivery.cpp
++++ b/src/stream/stream_delivery.cpp
+@@ -1,9 +1,11 @@
+ #include "stream_controller.h"
+ #include "common/video_profile.h"
++#include "video/picture_cost.h"
+ #include <algorithm>
+ 
+ namespace {
+ constexpr qint64 FeedbackTimeoutUs = 10'000'000;
++constexpr qint64 NetworkTimeoutUs = 4'000'000; // it speaks every second, even without a GamePad
+ constexpr qint64 HelloTimeoutUs = 8'000'000;
+ constexpr qint64 BeginAckTimeoutUs = 3'000'000;
+ constexpr qint64 FrameAckTimeoutUs = 2'000'000;
+@@ -55,6 +57,7 @@ void StreamController::bridgeUpdated(bool wasReady)
+     if (link_.feedback().profile == stream::Profile && session_.bridgeStarted(session_.epoch()))
+     {
+         pipeline_.reset(lastRx);
++        steering_.reset();
+         lastWrite_ = 0;
+         status_ = "Streaming";
+         note("BEGIN accepted · profile 5");
+@@ -68,6 +71,39 @@ void StreamController::bridgeUpdated(bool wasReady)
+         pairingBeforeReport_ != link_.feedback().pairingCode)
+         emit changed();
+     pairingBeforeReport_ = link_.feedback().pairingCode;
++
++    for (const auto& timing : link_.feedback().timings)
++    {
++        const auto shift = steering_.correction(timing.sequence, timing.earlyUs, sequence_);
++        pipeline_.shift(shift);
++        const auto& course = courses_[timing.sequence % courses_.size()];
++        if (steering_.missed() && course.sequence == timing.sequence)
++            note(QString("LATE seq=%1 early_us=%2 shift_us=%3 target_us=%4 | wake=%5 capture=%6 "
++                         "convert=%7 handover=%8 encode=%9 stall=%10 | bytes=%11 qp=%12 full=%13")
++                     .arg(timing.sequence)
++                     .arg(timing.earlyUs)
++                     .arg(shift)
++                     .arg(steering_.target())
++                     .arg(course.wakeUs)
++                     .arg(course.sourceUs)
++                     .arg(course.convertUs)
++                     .arg(course.handoverUs)
++                     .arg(course.encodeUs)
++                     .arg(course.stallUs)
++                     .arg(course.bytes)
++                     .arg(course.qp)
++                     .arg(course.idr));
++        if (pacingTrace_.enabled())
++            pacingTrace_.add(QString("event=steer at_us=%1 seq=%2 early_us=%3 shift_us=%4 target_us=%5")
++                                 .arg(pacing::nowUs())
++                                 .arg(timing.sequence)
++                                 .arg(timing.earlyUs)
++                                 .arg(shift)
++                                 .arg(steering_.target())
++                                 .toUtf8());
++    }
++    if (session_.state() == stream::SessionLifecycle::State::Streaming)
++        encodeFrame(elapsedUs()); // a finished picture makes room for the next
+ }
+ void StreamController::encoderOutput(const QByteArray& record, bool idr, quint64 epoch)
+ {
+@@ -94,6 +130,14 @@ void StreamController::encoderOutput(const QByteArray& record, bool idr, quint64
+ 
+     pictureSize_.encoded(idr && !submittedIdr_ ? toffee::video::MAX_RECORD_BYTES : record.size(),
+                          idr && submittedIdr_);
++    course_.sequence = sequence_;
++    course_.encodeUs = now - encoderWriteAt_;
++    course_.stallUs = std::exchange(stallUs_, 0);
++    course_.bytes = record.size();
++    course_.idr = idr;
++    courses_[sequence_ % courses_.size()] = course_;
++    if (plannedCapture_)
++        steering_.sent(sequence_, pacing::nowUs() - plannedCapture_, idr);
+     const auto bytes = stream::packet(VIDEO_FRAME, sequence_, record);
+     if (deliveryProfile_)
+         delivery_.sent(sequence_, now, {record.size(), idr, now - encoderWriteAt_});
+@@ -111,6 +155,7 @@ void StreamController::encoderOutput(const QByteArray& record, bool idr, quint64
+     stats_.current.bytes += bytes.size();
+     stats_.idrs += idr;
+     lastWrite_ = now;
++    encodeFrame(now); // one may have become ready meanwhile
+ }
+ void StreamController::tick()
+ {
+@@ -124,6 +169,8 @@ void StreamController::tick()
+     if (!capture_.paused() && !capture_.scene().capturing())
+         capture_.scene().advance((now - lastTick_) / 1000000.0, input_.active(), input_.axes(),
+                                  input_.buttons());
++    if (lastTick_)
++        stallUs_ = std::max(stallUs_, now - lastTick_);
+     lastTick_ = now;
+     capture_.tick(now, session_.active() || session_.stopping());
+     if (connected() && !session_.stopping() && !session_.resetting() &&
+@@ -135,9 +182,10 @@ void StreamController::tick()
+         disconnectDevice();
+         return;
+     }
+-    if (connected() && ready() && link_.quietFor() > FeedbackTimeoutUs)
++    if (link_.network() ? link_.reachable() && link_.quietFor() > NetworkTimeoutUs
++                        : connected() && ready() && link_.quietFor() > FeedbackTimeoutUs)
+     {
+-        fail("ESP feedback timed out");
++        fail("The bridge went silent");
+         return;
+     }
+     if (session_.stopping())
+@@ -169,19 +217,22 @@ void StreamController::tick()
+         return;
+     if (pipeline_.preparationDue(now))
+         prepareFrame(now);
+-    if (encoder_.busy())
+-    {
+-        if (pipeline_.encodeDue(now))
+-            ++stats_.encoderWaitTicks;
+-        return;
+-    }
+-    if (!pipeline_.encodeDue(now))
++    encodeFrame(now);
++}
++void StreamController::encodeFrame(qint64 now)
++{
++    if (!ready() || link_.feedback().profile != stream::Profile)
+         return;
+     if (!pipeline_.hasFrame())
+     {
+         ++stats_.rawWaitTicks;
+         return;
+     }
++    if (encoder_.busy())
++    {
++        ++stats_.encoderWaitTicks;
++        return;
++    }
+     if (!link_.feedback().canSend(sequence_))
+     {
+         ++stats_.creditWaitTicks;
+@@ -191,23 +242,41 @@ void StreamController::tick()
+     if (pacingTrace_.enabled())
+         pacingTrace_.add(
+             QString("event=submit at_us=%1 seq=%2 serial=%3 published_us=%4 prepare_id=%5 "
+-                    "late_us=%6 encoder_wait_ticks=%7 credit_wait_ticks=%8 raw_wait_ticks=%9")
++                    "age_us=%6 encoder_wait_ticks=%7 credit_wait_ticks=%8 raw_wait_ticks=%9")
+                 .arg(pacing::nowUs())
+                 .arg(sequence_)
+                 .arg(pipeline_.latest().serial)
+                 .arg(pipeline_.latest().publishedUs)
+                 .arg(pipeline_.latest().prepareAt)
+-                .arg(pipeline_.lateness(now))
++                .arg(pipeline_.age(now))
+                 .arg(stats_.encoderWaitTicks)
+                 .arg(stats_.creditWaitTicks)
+                 .arg(stats_.rawWaitTicks)
+                 .toUtf8());
+     stats_.encoderWaitTicks = stats_.creditWaitTicks = stats_.rawWaitTicks = 0;
+-    auto frame = pipeline_.take(now);
++    auto frame = pipeline_.take();
+     encodeAt_ = frame.prepareAt;
+     encoderWriteAt_ = now;
+     submittedIdr_ = idr;
+-    if (!encoder_.submit(frame.pixels, idr, pictureSize_.qp()))
++    int qp = pictureSize_.qp();
++    if (encodedPixels_.size() == frame.pixels.size())
++    {
++        const auto bytes = [](const QByteArray& a) {
++            return reinterpret_cast<const std::uint8_t*>(a.constData());
++        };
++        qp = pictureSize_.qpFor(encodedPixels_.constData() == frame.pixels.constData()
++                                    ? 0
++                                    : video::pictureCost(bytes(frame.pixels), bytes(encodedPixels_)));
++    }
++    encodedPixels_ = frame.pixels;
++    plannedCapture_ = frame.captureAt;
++    course_ = {};
++    course_.wakeUs = frame.workerStart - frame.captureAt;
++    course_.convertUs = frame.convertUs;
++    course_.sourceUs = frame.workerDone - frame.workerStart - frame.convertUs;
++    course_.handoverUs = pacing::nowUs() - frame.workerDone;
++    course_.qp = qp;
++    if (!encoder_.submit(frame.pixels, idr, qp))
+     {
+         if (session_.active())
+             fail("Encoder input write failed");
+@@ -245,9 +314,11 @@ void StreamController::tick()
+ }
+ void StreamController::prepareFrame(qint64 now)
+ {
+-    pipeline_.preparing(now);
++    const auto captureAt = pipeline_.preparing(now);
+     const auto epoch = session_.epoch();
+-    capture_.preparer().request(capture_.request(now), [this, epoch](stream::PreparedFrame frame) {
++    auto request = capture_.request(captureAt);
++    request.captureAt = pacing::nowUs() + (captureAt - now);
++    capture_.preparer().request(std::move(request), [this, epoch](stream::PreparedFrame frame) {
+         if (!session_.accepts(epoch))
+             return;
+         if (frame.pixels.isEmpty())
+@@ -291,5 +362,6 @@ void StreamController::prepareFrame(qint64 now)
+                                  .arg(frame.requestedUs)
+                                  .toUtf8());
+         pipeline_.publish(std::move(frame));
++        encodeFrame(elapsedUs());
+     });
+ }
+diff --git a/src/stream/stream_session.cpp b/src/stream/stream_session.cpp
+index af2519a..4ee1030 100644
+--- a/src/stream/stream_session.cpp
++++ b/src/stream/stream_session.cpp
+@@ -1,4 +1,5 @@
+ #include "stream_controller.h"
++#include "common/realtime.h"
+ #include <QDateTime>
+ #include <QDir>
+ #include <QRandomGenerator>
+@@ -41,7 +42,7 @@ void StreamController::connectDevice(const QString& port)
+     }
+     lastPort_ = port;
+     session_.connected(false);
+-    status_ = "Port open · waiting for GamePad";
++    updateIdleStatus();
+     note(status_ + " on " + port);
+     emit changed();
+ }
+@@ -79,6 +80,8 @@ void StreamController::startStream()
+     if (!encoder_.idle() || !session_.start())
+         return;
+     capture_.cancel();
++    realtime::keepFast(GetCurrentProcess());
++    awake_.set(keepAwake_);
+     error_.clear();
+     stats_ = {};
+     if (pacingTrace_.enabled())
+@@ -93,6 +96,7 @@ void StreamController::startStream()
+     status_ = "Starting encoder";
+     note(status_);
+     pictureSize_.begin(stream::VideoQp);
++    encodedPixels_.clear();
+     note(QString("Video: QP %1, %2 preset").arg(stream::VideoQp).arg(stream::VideoPreset));
+     if (!encoder_.start(encoder, {}, session_.epoch(), stream::VideoQp, stream::VideoPreset))
+     {
+@@ -211,6 +215,7 @@ void StreamController::halt(bool sendEnd)
+                              .arg(stats_.totalFrames)
+                              .toUtf8());
+     session_.stop();
++    awake_.set(false);
+     pipeline_.reset();
+     encoder_.stop();
+     stopDeadline_ = elapsedUs() + StopDrainTimeoutUs;
+@@ -247,8 +252,15 @@ void StreamController::closeTransport()
+ }
+ void StreamController::updateIdleStatus()
+ {
+-    status_ = connected() ? (link_.feedback().ready ? "GamePad ready" : "Port open · waiting for GamePad")
+-                          : "Disconnected";
++    if (!connected())
++        status_ = "Disconnected";
++    else if (link_.feedback().ready)
++        status_ = "GamePad ready";
++    else if (link_.network())
++        status_ = link_.reachable() ? "Raspberry Pi connected · waiting for GamePad"
++                                    : "Looking for the Raspberry Pi";
++    else
++        status_ = "Port open · waiting for GamePad";
+ }
+ void StreamController::finishStop()
+ {
+@@ -395,9 +407,10 @@ void StreamController::reconnectTick()
+     if (!connected())
+     {
+         const auto ports = QSerialPortInfo::availablePorts();
+-        const bool present = std::any_of(ports.begin(), ports.end(), [this](const auto& info) {
+-            return info.portName() == lastPort_;
+-        });
++        const bool present =
++            isNetworkPort(lastPort_) ||
++            std::any_of(ports.begin(), ports.end(),
++                        [this](const auto& info) { return info.portName() == lastPort_; });
+         status_ = "Reconnecting to " + lastPort_;
+         emit changed();
+         if (present)
+diff --git a/src/stream/stream_state.h b/src/stream/stream_state.h
+index ca249d0..0b14644 100644
+--- a/src/stream/stream_state.h
++++ b/src/stream/stream_state.h
+@@ -11,7 +11,9 @@
+ 
+ namespace stream {
+ inline constexpr int VideoQp = 8;
+-inline constexpr const char* VideoPreset = "fast";
++// Measured on an i7-12700K with tests/encoder/bench.cpp, 99% of busy pictures: fast 5.8 ms, veryfast 2.7 ms,
++// superfast 2.4 ms, all at the same picture size and quantizer.
++inline constexpr const char* VideoPreset = "veryfast";
+ 
+ struct StatsWindow {
+     quint64 frames = 0, bytes = 0;
+@@ -118,18 +120,61 @@ class PictureSizeControl {
+     static constexpr qsizetype FrameBytes = 11 * 1024; 
+     static constexpr qsizetype SavedBytes = 8 * 1024;
+     static constexpr int CalmPictures = 4;
++    // One picture may be this large when a lot changes at once. Over 64 KB it could not be sent.
++    static constexpr double BurstBytes = 32 * 1024;
+ 
+     void begin(int sharpestQp)
+     {
+         sharpest_ = qp_ = sharpestQp;
+         calm_ = 0;
+         credit_ = SavedBytes;
++        lastQp_ = 0;
++        planned_ = false;
++        expected_ = lastCost_ = 0;
++        ratio_ = 1;
+     }
+     int qp() const { return qp_; }
++    // The quantizer for the next picture, given its pictureCost. Usually qp(), but when much of the
++    // screen changes at once that would give a picture too large to send. The encoder would have to
++    // make another, full one, and miss the picture's turn.
++    int qpFor(double cost)
++    {
++        // Only a picture like the one before tells how well this kind can be predicted. A camera that
++        // turns gives small pictures at the same cost as a new scene.
++        const bool alike = lastCost_ > cost / 3;
++        const double ratio = alike ? ratio_ : 1;
++        int qp = qp_;
++        while (qp < toffee::video::MAX_PICTURE_QP && ratio * typicalBytes(cost, qp) > BurstBytes)
++            ++qp;
++        // Come back in steps after such a picture: the guess above is rough so far from its quantizer.
++        if (alike && planned_)
++            qp = std::max(qp, lastQp_ - 6);
++        planned_ = qp > qp_;
++        lastQp_ = qp;
++        lastCost_ = cost;
++        expected_ = typicalBytes(cost, qp);
++        return qp;
++    }
++    // From tests/encoder/cuts.py: window, text and photo pictures right after another one.
++    static double typicalBytes(double cost, int qp)
++    {
++        return 5.5 * 1024 * cost * std::exp2((32 - qp) / (qp < 32 ? 9.5 : 7.5));
++    }
+     void encoded(qsizetype bytes, bool idr)
+     {
+         if (bytes <= 0)
+             return;
++        if (!idr && expected_ > 512)
++            ratio_ = std::clamp(double(bytes) / expected_, 0.02, 2.0);
++        if (planned_ && !idr && bytes < 2 * BurstBytes)
++        {
++            // Large on purpose. Go on from its quantizer, unless it was easier than expected.
++            if (bytes > FrameBytes)
++                qp_ = lastQp_;
++            credit_ = 0;
++            calm_ = 0;
++            return;
++        }
+         credit_ = std::min(SavedBytes, credit_ + FrameBytes - bytes);
+         // IDR pictures have their own quantizer, so their size says little about the next P.
+         if (idr)
+@@ -156,7 +201,9 @@ class PictureSizeControl {
+         qp_ = std::min(toffee::video::MAX_PICTURE_QP, qp_ + std::max(1, steps));
+     }
+     qsizetype credit_ = SavedBytes;
+-    int sharpest_ = 32, qp_ = 32, calm_ = 0;
++    int sharpest_ = 32, qp_ = 32, calm_ = 0, lastQp_ = 0;
++    bool planned_ = false;
++    double expected_ = 0, lastCost_ = 0, ratio_ = 1;
+ };
+ 
+ // Pictures handed to the bridge and not yet reported done.
+@@ -219,22 +266,35 @@ class DeliveryTracker {
+     std::map<std::uint32_t, Sample> samples_;
+ };
+ 
++// One picture at a time from capture to encoder. The captures keep the rhythm; everything after
++// them happens as soon as it can.
+ class FramePipeline {
+   public:
+-    void reset(qint64 firstDeadline = 0)
++    void reset(qint64 firstCapture = 0)
+     {
+         preparing_ = false;
+-        prepareAt_ = nextPrepare_ = 0;
+-        nextFrame_ = firstDeadline;
++        prepareAt_ = 0;
++        nextPrepare_ = firstCapture;
+         latest_ = {};
+     }
+-    bool preparationDue(qint64 now) const { return !preparing_ && now >= nextPrepare_; }
+-    void preparing(qint64 now)
++    // Asked for this long before its time, so a busy moment in this thread does not delay a capture.
++    static constexpr qint64 LeadUs = 5000;
++    bool preparationDue(qint64 now) const { return !preparing_ && now + LeadUs >= nextPrepare_; }
++    // Returns when to capture.
++    qint64 preparing(qint64 now)
+     {
+         preparing_ = true;
+-        prepareAt_ = now;
++        prepareAt_ = std::max(now, nextPrepare_);
+         nextPrepare_ = pacing::advanceFrameDeadline(nextPrepare_, now);
++        return prepareAt_;
++    }
++    // Moves the rhythm: later if positive.
++    void shift(qint64 us)
++    {
++        if (nextPrepare_)
++            nextPrepare_ += us;
+     }
++    bool preparing() const { return preparing_; }
+     bool preparationTimedOut(qint64 now) const { return preparing_ && now - prepareAt_ > 2000000; }
+     bool hasFrame() const { return !latest_.pixels.isEmpty(); }
+     void publish(PreparedFrame frame)
+@@ -243,17 +303,12 @@ class FramePipeline {
+         latest_ = std::move(frame);
+     }
+     const PreparedFrame& latest() const { return latest_; }
+-    bool encodeDue(qint64 now) const { return now >= nextFrame_; }
+-    qint64 lateness(qint64 now) const { return std::max<qint64>(0, now - nextFrame_); }
+-    PreparedFrame take(qint64 now)
+-    {
+-        nextFrame_ = pacing::advanceFrameDeadline(nextFrame_, now);
+-        return std::exchange(latest_, {});
+-    }
++    qint64 age(qint64 now) const { return std::max<qint64>(0, now - latest_.prepareAt); }
++    PreparedFrame take() { return std::exchange(latest_, {}); }
+ 
+   private:
+     PreparedFrame latest_;
+     bool preparing_ = false;
+-    qint64 prepareAt_ = 0, nextPrepare_ = 0, nextFrame_ = 0;
++    qint64 prepareAt_ = 0, nextPrepare_ = 0;
+ };
+ } // namespace stream
+diff --git a/src/transport/device_transport.cpp b/src/transport/device_transport.cpp
+index caab09e..cb9e828 100644
+--- a/src/transport/device_transport.cpp
++++ b/src/transport/device_transport.cpp
+@@ -1,6 +1,7 @@
+ #include "device_transport.h"
++#include "common/monotonic_clock.h"
++#include <QDeadlineTimer>
+ #include <QScopedValueRollback>
+-#include <QTimer>
+ 
+ DeviceTransport::DeviceTransport()
+ {
+@@ -17,6 +18,21 @@ DeviceTransport::DeviceTransport()
+                 if (error != QSerialPort::NoError && error != QSerialPort::NotOpenError)
+                     report("Serial: " + serial_.errorString());
+             });
++    connect(&socket_, &QTcpSocket::readyRead, this, [this] {
++        const auto bytes = socket_.readAll();
++        if (!bytes.isEmpty())
++            emit received(bytes);
++    });
++    connect(&socket_, &QTcpSocket::connected, this, [this] {
++        lookTimer_.stop();
++        socket_.setSocketOption(QAbstractSocket::LowDelayOption, 1);
++        socket_.setSocketOption(QAbstractSocket::KeepAliveOption, 1);
++        emit connected();
++    });
++    connect(&socket_, &QTcpSocket::disconnected, this,
++            [this] { report("The connection to the bridge at " + host_ + " was lost"); });
++    lookTimer_.setInterval(2000);
++    connect(&lookTimer_, &QTimer::timeout, this, &DeviceTransport::look);
+ }
+ DeviceTransport::~DeviceTransport() { close(); }
+ void DeviceTransport::report(const QString& message)
+@@ -41,6 +57,8 @@ bool DeviceTransport::open(const QString& port)
+     ++generation_;
+     error_.clear();
+     queue_.clear();
++    if (isNetworkPort(port))
++        return openNetwork(port);
+     serial_.setPortName(port);
+     serial_.setBaudRate(115200);
+     serial_.setDataBits(QSerialPort::Data8);
+@@ -63,10 +81,69 @@ bool DeviceTransport::open(const QString& port)
+     }
+     return true;
+ }
++bool DeviceTransport::openNetwork(const QString& port)
++{
++    const auto parts = port.mid(4).trimmed().split(':');
++    bool ok = true;
++    const int number = parts.size() > 1 ? parts[1].toInt(&ok) : NetworkBridgePort;
++    if (parts.size() > 2 || parts[0].isEmpty() || !ok || number < 1 || number > 65535)
++    {
++        error_ = "Not a network address: " + port.mid(4);
++        return false;
++    }
++    host_ = parts[0];
++    hostPort_ = quint16(number);
++    networkName_ = port;
++    look();
++    lookTimer_.start();
++    return true;
++}
++// The Raspberry Pi may still be starting, so keep trying until it is there or someone closes us.
++void DeviceTransport::look()
++{
++    QScopedValueRollback<bool> guard(changing_, true);
++    socket_.abort();
++    socket_.connectToHost(host_, hostPort_);
++}
++bool DeviceTransport::writeNetwork(const QByteArray& bytes, qint64 tag)
++{
++    if (!reachable())
++    {
++        error_ = "The bridge at " + host_ + " is not connected";
++        return false;
++    }
++    if (socket_.bytesToWrite() + bytes.size() > SerialWriteQueue::Capacity)
++    {
++        error_ = "The network connection to the bridge is stuck";
++        return false;
++    }
++    const auto start = pacing::nowUs();
++    if (socket_.write(bytes) != bytes.size())
++    {
++        error_ = "Network: " + socket_.errorString();
++        return false;
++    }
++    socket_.flush(); // hand it to Windows now, not when the event loop gets round to it
++    if (profiling_ && tag >= 0)
++        emit recordWritten(tag, 0, pacing::nowUs() - start);
++    return true;
++}
++bool DeviceTransport::drain(int timeoutMs)
++{
++    if (!network())
++        return queue_.drain(timeoutMs);
++    QDeadlineTimer deadline(timeoutMs);
++    while (reachable() && socket_.bytesToWrite() > 0 && !deadline.hasExpired())
++        socket_.waitForBytesWritten(int(deadline.remainingTime()));
++    return socket_.bytesToWrite() == 0;
++}
+ void DeviceTransport::close()
+ {
+     QScopedValueRollback<bool> guard(changing_, true);
+     ++generation_;
++    lookTimer_.stop();
++    networkName_.clear();
++    socket_.abort();
+     native_.closeSession();
+     if (resetting_ && serial_.isOpen())
+         serial_.setRequestToSend(false);
+@@ -79,6 +156,8 @@ bool DeviceTransport::resetOutput()
+ {
+     if (!isOpen())
+         return false;
++    if (network())
++        return true; // TCP loses nothing, so there is nothing to recover
+     QScopedValueRollback<bool> guard(changing_, true);
+     ++generation_;
+     native_.closeSession();
+@@ -92,6 +171,8 @@ bool DeviceTransport::resetOutput()
+ }
+ bool DeviceTransport::enqueue(const QByteArray& bytes, qint64 tag, bool urgent)
+ {
++    if (network())
++        return writeNetwork(bytes, tag);
+     if (queue_.enqueue(bytes, tag, urgent))
+         return true;
+     error_ = queue_.error();
+@@ -108,6 +189,11 @@ bool DeviceTransport::resetPulse()
+ {
+     if (!isOpen() || resetting_ || busy())
+         return false;
++    if (network()) // it needs no reset
++    {
++        QMetaObject::invokeMethod(this, &DeviceTransport::resetFinished, Qt::QueuedConnection);
++        return true;
++    }
+     if (!setRequestToSend(true))
+         return false;
+     resetting_ = true;
+diff --git a/src/transport/device_transport.h b/src/transport/device_transport.h
+index 0ce173c..b193b1a 100644
+--- a/src/transport/device_transport.h
++++ b/src/transport/device_transport.h
+@@ -3,6 +3,13 @@
+ #include "serial_write_queue.h"
+ #include <QSerialPort>
+ #include <QSerialPortInfo>
++#include <QTcpSocket>
++#include <QTimer>
++
++// A bridge on the network (padbridge on a Raspberry Pi) is named tcp:address or tcp:address:port.
++// Anything else is a serial port.
++inline constexpr quint16 NetworkBridgePort = 50200;
++inline bool isNetworkPort(const QString& port) { return port.startsWith("tcp:", Qt::CaseInsensitive); }
+ 
+ inline int bridgePortScore(const QSerialPortInfo& port)
+ {
+@@ -23,17 +30,32 @@ class DeviceTransport : public QObject {
+     bool open(const QString& port);
+     void close();
+     bool resetOutput();
+-    bool isOpen() const { return serial_.isOpen(); }
+-    QString portName() const { return serial_.portName(); }
++    // A network bridge counts as open while we look for it; reachable() says if it was found.
++    bool isOpen() const { return network() || serial_.isOpen(); }
++    bool network() const { return !networkName_.isEmpty(); }
++    bool reachable() const
++    {
++        return network() ? socket_.state() == QAbstractSocket::ConnectedState : serial_.isOpen();
++    }
++    QString portName() const { return network() ? networkName_ : serial_.portName(); }
+     QString errorString() const { return error_; }
+-    void setProfiling(bool enabled) { queue_.setProfiling(enabled); }
++    void setProfiling(bool enabled)
++    {
++        profiling_ = enabled;
++        queue_.setProfiling(enabled);
++    }
+     bool enqueue(const QByteArray& bytes, qint64 tag = -1, bool urgent = false);
+-    bool busy() const { return queue_.busy(); }
+-    bool drain(int timeoutMs) { return queue_.drain(timeoutMs); } // final destruction/CLI only
+-    void clearInput() { serial_.clear(QSerialPort::Input); }
++    bool busy() const { return network() ? socket_.bytesToWrite() > 0 : queue_.busy(); }
++    bool drain(int timeoutMs); // final destruction/CLI only
++    void clearInput()
++    {
++        if (!network())
++            serial_.clear(QSerialPort::Input);
++    }
+     bool setRequestToSend(bool enabled);
+     bool resetPulse();
+   signals:
++    void connected(); // a network bridge was found
+     void received(const QByteArray& bytes);
+     void failed(const QString& message);
+     void recordWritten(qint64 tag, qint64 queueUs, qint64 writeUs);
+@@ -41,9 +63,17 @@ class DeviceTransport : public QObject {
+ 
+   private:
+     void report(const QString& message);
++    bool openNetwork(const QString& port);
++    void look();
++    bool writeNetwork(const QByteArray& bytes, qint64 tag);
+     QSerialPort serial_;
+     NativeSerialWriter native_{serial_};
+     SerialWriteQueue queue_{native_};
++    QTcpSocket socket_;
++    QTimer lookTimer_;
++    QString networkName_, host_;
++    quint16 hostPort_ = 0;
++    bool profiling_ = false;
+     QString error_;
+     quint64 generation_ = 0;
+     bool changing_ = false, resetting_ = false;
+diff --git a/src/transport/native_serial_writer.cpp b/src/transport/native_serial_writer.cpp
+index f5149ad..ee0b28f 100644
+--- a/src/transport/native_serial_writer.cpp
++++ b/src/transport/native_serial_writer.cpp
+@@ -5,7 +5,7 @@
+ #include <chrono>
+ #include <condition_variable>
+ #include <mutex>
+-#include <thread>
++#include "common/worker_thread.h"
+ #ifndef NOMINMAX
+ #define NOMINMAX
+ #endif
+@@ -13,7 +13,7 @@
+ 
+ struct NativeSerialWriter::State {
+     static constexpr int InFlight = 8;
+-    std::thread worker;
++    WorkerThread worker;
+     std::mutex mutex;
+     std::condition_variable wake;
+     std::atomic_bool stop{false};
+@@ -126,7 +126,7 @@ bool NativeSerialWriter::openSession()
+         return false;
+     }
+     const auto generation = generation_;
+-    state->worker = std::thread([this, state, generation] {
++    state->worker = WorkerThread([this, state, generation] {
+         while (true)
+         {
+             QByteArray bytes;
+diff --git a/src/ui/qml/ConnectPage.qml b/src/ui/qml/ConnectPage.qml
+index d54cf71..2ff4345 100644
+--- a/src/ui/qml/ConnectPage.qml
++++ b/src/ui/qml/ConnectPage.qml
+@@ -24,7 +24,7 @@ ColumnLayout {
+                 Layout.fillWidth: true; spacing: 4
+                 Label { text: "Second screen"; font.weight: Font.DemiBold }
+                 Label {
+-                    text: page.preferences.secondScreen
++                    text: page.preferences.secondScreen || page.preferences.autoStream
+                         ? page.workspace.secondScreen.status
+                         : "Use the GamePad as an extra monitor. Toffee connects and starts the stream by itself."
+                     color: "#a2a2a2"; font.pixelSize: 12; Layout.fillWidth: true; wrapMode: Text.WordWrap
+@@ -45,7 +45,7 @@ ColumnLayout {
+             Item { Layout.fillWidth: true }
+             Label {
+                 text: page.transport.pairingCode ? "Pairing"
+-                    : page.hasSource ? (page.transport.streaming ? "Sending to ESP" : "Local preview") : "No source"
++                    : page.hasSource ? (page.transport.streaming ? "Sending to the GamePad" : "Local preview") : "No source"
+                 color: "#a6a6a6"
+                 font.pixelSize: 12
+             }
+@@ -158,7 +158,7 @@ ColumnLayout {
+                 Layout.fillWidth: true
+                 model: page.backend.ports; textRole: "label"
+                 currentIndex: count ? page.workspace.selectedPortIndex : -1
+-                displayText: count ? currentText : "No serial ports found"
++                displayText: count ? currentText : "No bridge found"
+                 enabled: count > 0 && !page.transport.connected && !page.flasher.flashing
+                 onActivated: { page.workspace.portPicked = true; page.workspace.selectedPortIndex = currentIndex }
+             }
+@@ -166,6 +166,7 @@ ColumnLayout {
+                 ActionButton { text: "Refresh"; enabled: !page.transport.connected && !page.flasher.flashing; onClicked: page.backend.refreshPorts() }
+                 ActionButton {
+                     text: "Restart ESP"
++                    visible: !page.transport.portName.startsWith("tcp:")
+                     enabled: page.transport.connected && !page.transport.busy && !page.flasher.flashing
+                     onClicked: page.transport.restartDevice()
+                 }
+@@ -218,7 +219,7 @@ ColumnLayout {
+             return "Turn on the GamePad. A paired GamePad connects by itself; for a new one, press Pair new GamePad."
+         if (page.hasSource && page.transport.sceneMode === StreamController.Interactive)
+             return "Left stick / D-pad: move · Right stick: target · A: boost · B: reset · X: colour"
+-        return "ACK measures ESP completion, not GamePad display latency."
++        return "ACK measures the bridge's completion, not GamePad display latency."
+     }
+     Label {
+         text: page.statusLine
+diff --git a/src/ui/qml/Main.qml b/src/ui/qml/Main.qml
+index 50f6515..d519d8c 100644
+--- a/src/ui/qml/Main.qml
++++ b/src/ui/qml/Main.qml
+@@ -8,8 +8,11 @@ import QtCore
+ ApplicationWindow {
+     id: window
+     width: 1160; height: 800
+-    minimumWidth: 900; minimumHeight: 620
++    // Smaller where the display is: it may have been made smaller for the GamePad.
++    minimumWidth: Math.min(900, Screen.desktopAvailableWidth)
++    minimumHeight: Math.min(620, Screen.desktopAvailableHeight - 40)
+     visible: true
++    visibility: Qt.application.arguments.includes("--minimized") ? Window.Minimized : Window.AutomaticVisibility
+     title: "Toffee"
+     color: "#202020"
+     font.family: "Segoe UI"
+@@ -38,6 +41,9 @@ ApplicationWindow {
+         property bool realTouch: true
+         property bool gamepadMonitor: false
+         property bool secondScreen: false
++        property string networkBridge: ""
++        property bool autoStream: false
++        property string screenSize: "1280x720"
+         property bool dsuServer: false
+         property int monitorSize: 1
+         property bool audioEnabled: true
+@@ -45,7 +51,7 @@ ApplicationWindow {
+         property int gamepadBrightness: 3
+         property string audioDeviceId: ""
+     }
+-    FrontendController { id: frontend }
++    FrontendController { id: frontend; networkBridge: userPreferences.networkBridge }
+     DsuServer { id: emulatorInput; input: stream.input; enabled: userPreferences.dsuServer }
+     FirmwareFlasher { id: firmwareFlasher }
+     VirtualDisplay {
+@@ -54,6 +60,12 @@ ApplicationWindow {
+         size: userPreferences.monitorSize
+         onScreenNameChanged: if (screenName) captureTimer.restart()
+     }
++    ScreenSize {
++        id: screenSize
++        size: userPreferences.screenSize
++        active: stream.streaming && stream.sceneMode === StreamController.DisplayCapture
++            && !gamepadMonitor.enabled
++    }
+     // The GamePad shows its own monitor, so a touch there should land on that monitor.
+     Binding { target: stream.input; property: "touchArea"; value: gamepadMonitor.area }
+     Timer {
+@@ -61,13 +73,14 @@ ApplicationWindow {
+         interval: 1500 // Qt learns about the new screen a moment after Windows does
+         onTriggered: stream.captureDisplay(gamepadMonitor.screenName)
+     }
+-    StreamController { id: stream; objectName: "streamController" }
++    StreamController { id: stream; objectName: "streamController"; keepAwake: true }
+     property alias secondScreen: secondScreen
+     SecondScreen {
+         id: secondScreen
+         preferences: userPreferences; stream: stream; monitor: gamepadMonitor
+         frontend: frontend; flasher: firmwareFlasher; workspace: window
+     }
++    readonly property bool hasSource: connectPage.hasSource
+     function showCapture() { connectPage.hasSource = true }
+     Binding { target: stream; property: "audioEnabled"; value: userPreferences.audioEnabled }
+     Binding { target: stream; property: "audioGain"; value: userPreferences.audioGain }
+@@ -102,7 +115,7 @@ ApplicationWindow {
+             anchors.fill: parent; anchors.leftMargin: 18; anchors.rightMargin: 18; spacing: 9
+             Rectangle { Layout.preferredWidth: 6; Layout.preferredHeight: 6; radius: 3; color: "#898989" }
+             Label { text: stream.status; color: stream.ready ? "#91d5ba" : "#b5b5b5"; font.pixelSize: 11 }
+-            Label { text: "·   ESP32-C5"; color: "#808080"; font.pixelSize: 11 }
++            Label { text: stream.portName.startsWith("tcp:") ? "·   Raspberry Pi" : "·   ESP32-C5"; color: "#808080"; font.pixelSize: 11 }
+             Item { Layout.fillWidth: true }
+             Label { text: stream.connected ? stream.portName : "Toffee"; color: "#969696"; font.pixelSize: 11 }
+         }
+@@ -177,7 +190,7 @@ ApplicationWindow {
+                 FlashPage { backend: frontend; workspace: window; flasher: firmwareFlasher; transport: stream }
+                 ConnectPage { id: connectPage; backend: frontend; workspace: window; transport: stream; flasher: firmwareFlasher; preferences: userPreferences }
+                 InputsPage { preferences: userPreferences; input: stream.input; transport: stream }
+-                SettingsPage { preferences: userPreferences; monitor: gamepadMonitor; emulatorInput: emulatorInput; stream: stream }
++                SettingsPage { preferences: userPreferences; monitor: gamepadMonitor; emulatorInput: emulatorInput; stream: stream; screenSize: screenSize }
+             }
+         }
+     }
+diff --git a/src/ui/qml/SecondScreen.qml b/src/ui/qml/SecondScreen.qml
+index 7a76981..488a113 100644
+--- a/src/ui/qml/SecondScreen.qml
++++ b/src/ui/qml/SecondScreen.qml
+@@ -1,5 +1,8 @@
+ import QtQuick
+ 
++// Connects and streams without anyone pressing buttons: either the GamePad's own extra monitor
++// (second screen) or, with autoStream, the PC's main display.
++
+ Item {
+     id: mode
+     required property var preferences
+@@ -9,7 +12,7 @@ Item {
+     required property var flasher
+     required property var workspace
+ 
+-    readonly property bool on: preferences.secondScreen
++    readonly property bool on: preferences.secondScreen || preferences.autoStream
+     // Set when the user stops the stream or disconnects by hand, so Toffee does not undo it.
+     // Turning the mode off and on again clears it.
+     property bool held: false
+@@ -43,20 +46,22 @@ Item {
+     readonly property string status: {
+         if (!on)
+             return ""
+-        if (!monitor.installed)
++        if (preferences.secondScreen && !monitor.installed)
+             return "Install the monitor driver in Settings first."
+-        if (monitor.problem && monitor.status)
++        if (preferences.secondScreen && monitor.problem && monitor.status)
+             return monitor.status
+         if (needsFlash)
+             return "The bridge needs this version's firmware. Flash it from the Flash ESP page."
+         if (held)
+-            return "Paused. Press Start stream, or turn second screen off and on, to carry on."
++            return "Paused. Press Start stream to carry on."
+         if (!stream.connected)
+             return port ? "Connecting to the bridge on " + port + "…" : "Plug in the ESP32-C5 bridge."
+         if (stream.pairingCode)
+             return "Press SYNC on the GamePad and enter " + stream.pairingCode + "."
+         if (!stream.ready)
+             return "Turn on the GamePad."
++        if (!preferences.secondScreen)
++            return stream.streaming ? "On. The GamePad shows this PC's screen." : "Starting the stream…"
+         if (!monitor.active)
+             return "Adding the GamePad monitor…"
+         if (!capturingMonitor || !stream.sourceReady)
+@@ -78,7 +83,18 @@ Item {
+                     s.connectDevice(mode.port)
+                 return
+             }
+-            if (!mode.monitor.active || s.streaming)
++            if (s.streaming)
++                return
++            if (!mode.preferences.secondScreen) {
++                if (!mode.workspace.hasSource) {
++                    s.sceneMode = StreamController.DisplayCapture
++                    mode.workspace.showCapture()
++                } else if (s.ready && s.sourceReady) {
++                    s.startStream()
++                }
++                return
++            }
++            if (!mode.monitor.active)
+                 return
+             if (!mode.capturingMonitor) {
+                 s.captureDisplay(mode.monitor.screenName)
+diff --git a/src/ui/qml/SettingsPage.qml b/src/ui/qml/SettingsPage.qml
+index d5ada30..f69a6bd 100644
+--- a/src/ui/qml/SettingsPage.qml
++++ b/src/ui/qml/SettingsPage.qml
+@@ -10,13 +10,53 @@ ScrollView {
+     required property var monitor
+     required property var emulatorInput
+     required property var stream
++    required property var screenSize
+     clip: true; contentWidth: availableWidth
+     ColumnLayout {
+         width: page.availableWidth; spacing: 26
++        Panel {
++            title: "Raspberry Pi bridge"
++            FormRow {
++                title: "Address"
++                description: "The Raspberry Pi that runs padbridge, for example 192.168.0.50. Leave empty to use a USB bridge."
++                TextField {
++                    Accessible.name: "Raspberry Pi address"
++                    text: page.preferences.networkBridge
++                    enabled: !page.stream.connected
++                    placeholderText: "192.168.0.50"
++                    color: "#eeeeee"; placeholderTextColor: "#777777"
++                    background: Rectangle { color: "#202020"; radius: 4; border.color: parent.activeFocus ? "#f4c38a" : "#484848" }
++                    onEditingFinished: page.preferences.networkBridge = text.trim()
++                    Layout.preferredWidth: 200
++                }
++            }
++            FormRow {
++                title: "Stream by itself"
++                description: "Connects, and shows this PC's main display on the GamePad whenever the GamePad is on."
++                Switch {
++                    Accessible.name: "Stream by itself"
++                    checked: page.preferences.autoStream
++                    enabled: !page.preferences.secondScreen
++                    onToggled: page.preferences.autoStream = checked
++                }
++            }
++        }
+         Panel {
+             title: "GamePad output"
+             FormRow { title: "Video target"; Label { text: "864 × 480"; color: "#aaaaaa" } }
+             FormRow { title: "Frame rate"; Label { text: "59.94 fps"; color: "#aaaaaa" } }
++            FormRow {
++                title: "PC screen size while streaming"
++                description: "A smaller size makes everything on the GamePad bigger. The normal size comes back about ten seconds after the GamePad is switched off."
++                SelectBox {
++                    Accessible.name: "PC screen size while streaming"
++                    readonly property var sizes: [""].concat(page.screenSize.choices)
++                    model: sizes.map(size => size ? size.replace("x", " × ") : "Leave it as it is")
++                    currentIndex: Math.max(0, sizes.indexOf(page.preferences.screenSize))
++                    onActivated: page.preferences.screenSize = sizes[currentIndex]
++                    Layout.preferredWidth: 200
++                }
++            }
+             FormRow {
+                 title: "Screen brightness"
+                 description: "Sets the GamePad's own screen whenever the bridge is connected."
+diff --git a/src/video/capture_source.cpp b/src/video/capture_source.cpp
+index 25b4e22..fed9f53 100644
+--- a/src/video/capture_source.cpp
++++ b/src/video/capture_source.cpp
+@@ -205,6 +205,11 @@ CaptureSource::Snapshot CaptureSource::snapshot() const
+     QMutexLocker lock(&mutex_);
+     return {latest_, serial_, publishedUs_};
+ }
++CaptureSource::Snapshot CaptureSource::captureNow(int timeoutMs)
++{
++    native_.captureNow(timeoutMs);
++    return snapshot();
++}
+ QImage CaptureSource::fit(const QImage& image)
+ {
+     if (image.isNull())
+diff --git a/src/video/capture_source.h b/src/video/capture_source.h
+index cc4ad9a..97f59dc 100644
+--- a/src/video/capture_source.h
++++ b/src/video/capture_source.h
+@@ -22,6 +22,7 @@ class CaptureSource : public QObject {
+         qint64 publishedUs = 0;
+     };
+     Snapshot snapshot() const;
++    Snapshot captureNow(int timeoutMs); // from another thread
+     static QImage fit(const QImage& image);
+   signals:
+     void failed(const QString& message);
+diff --git a/src/video/native_capture.cpp b/src/video/native_capture.cpp
+index 845c5f8..3bb7f10 100644
+--- a/src/video/native_capture.cpp
++++ b/src/video/native_capture.cpp
+@@ -1,7 +1,9 @@
+ #include "native_capture.h"
+ #include <QThread>
+-#include <QElapsedTimer>
+ #include <atomic>
++#include <chrono>
++#include <condition_variable>
++#include <mutex>
+ #include <cstring>
+ #include "common/com_ptr.h"
+ #include "common/pacing_trace.h"
+@@ -139,17 +141,15 @@ const char* findTarget(const QString& device, Target& target)
+     for (unsigned ai = 0;; ++ai)
+     {
+         Com<IDXGIAdapter1> adapter;
+-        if (factory->EnumAdapters1(ai, adapter.put()) == DXGI_ERROR_NOT_FOUND)
++        // Any failure ends the list. Without a desktop (an SSH session, for one) Windows answers "not
++        // currently available" for every number, not "not found".
++        if (FAILED(factory->EnumAdapters1(ai, adapter.put())) || !adapter.p)
+             break;
+-        if (!adapter.p)
+-            continue;
+         for (unsigned oi = 0;; ++oi)
+         {
+             Com<IDXGIOutput> output;
+-            if (adapter->EnumOutputs(oi, output.put()) == DXGI_ERROR_NOT_FOUND)
++            if (FAILED(adapter->EnumOutputs(oi, output.put())) || !output.p)
+                 break;
+-            if (!output.p)
+-                continue;
+             DXGI_OUTPUT_DESC desc{};
+             if (FAILED(output->GetDesc(&desc)) || !desc.AttachedToDesktop)
+                 continue;
+@@ -191,6 +191,10 @@ class DisplayReader {
+                                      D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0,
+                                      D3D11_SDK_VERSION, device_.put(), &level, context_.put())))
+             return "D3D capture device creation failed";
++        // Our tiny copy should not queue behind a game's whole frame. Works as far as Windows allows.
++        Com<IDXGIDevice> dxgi;
++        if (SUCCEEDED(device_->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(dxgi.put()))))
++            dxgi->SetGPUThreadPriority(7);
+         // With Windows HDR on, plain duplication hands over 16-bit float frames. Asking for 8-bit
+         // frames only makes Windows convert the picture to SDR for us.
+         Com<IDXGIOutput5> output5;
+@@ -214,12 +218,12 @@ class DisplayReader {
+ 
+     bool showRegion(const QRect& region) { return scaler_.setSource(region); }
+ 
+-    Status read(QImage& image, Timing& timing, const char*& error)
++    Status read(QImage& image, Timing& timing, const char*& error, unsigned waitMs)
+     {
+         timing.acquireAt = pacing::nowUs();
+         DXGI_OUTDUPL_FRAME_INFO info{};
+         Com<IDXGIResource> resource;
+-        const auto result = duplication_->AcquireNextFrame(16, &info, resource.put());
++        const auto result = duplication_->AcquireNextFrame(waitMs, &info, resource.put());
+         if (result == DXGI_ERROR_WAIT_TIMEOUT)
+             return Status::NoChange;
+         if (FAILED(result))
+@@ -318,29 +322,89 @@ struct NativeCapture::Impl : QThread {
+         if (!stopping.load())
+             failure(QString::fromLatin1(text));
+     }
++    std::mutex mutex;
++    std::condition_variable wake, answered;
++    quint64 requests = 0, served = 0; // guarded by mutex
++    qint64 lastRequest = 0;           // guarded by mutex
++    static constexpr qint64 PreviewResumesUs = 200'000;
++
++    void captureNow(int timeoutMs)
++    {
++        std::unique_lock lock(mutex);
++        if (stopping.load() || !isRunning())
++            return;
++        const auto mine = ++requests;
++        lastRequest = pacing::nowUs();
++        wake.notify_one();
++        answered.wait_for(lock, std::chrono::milliseconds(timeoutMs),
++                          [&] { return served >= mine || stopping.load(); });
++    }
++    // Waits until the stream asks for a picture or, while there is no stream, the next preview is
++    // due. Returns the request it answers.
++    quint64 nextTurn(qint64& previewAt)
++    {
++        std::unique_lock lock(mutex);
++        while (!stopping.load() && requests == served)
++        {
++            const auto now = pacing::nowUs();
++            const auto until =
++                std::max(previewAt, lastRequest ? lastRequest + PreviewResumesUs : 0);
++            if (now >= until)
++            {
++                previewAt = pacing::advanceFrameDeadline(previewAt, now);
++                break;
++            }
++            wake.wait_for(lock, std::chrono::microseconds(until - now));
++        }
++        return requests;
++    }
++    void finishTurn(quint64 request)
++    {
++        std::lock_guard lock(mutex);
++        served = request;
++        answered.notify_all();
++    }
++    void pause(int ms)
++    {
++        for (int waited = 0; waited < ms && !stopping.load(); waited += 20)
++            QThread::msleep(20);
++    }
++
+     void run() override
++    {
++        bool everWorked = false;
++        // Windows ends a capture whenever the display changes mode: a game going full screen, a
++        // permission prompt, the lock screen. Once a capture has worked, keep coming back to it.
++        while (const char* why = capture(everWorked))
++        {
++            if (!everWorked)
++                return fail(why);
++            pause(100);
++        }
++    }
++    // Returns why it ended, or null if it was asked to stop.
++    const char* capture(bool& everWorked)
+     {
+         Target target;
+         if (const char* why = findTarget(device, target))
+-            return fail(why);
++            return stopping.load() ? nullptr : why;
+         DisplayReader reader;
+         if (const char* why = reader.open(target, bool(crop)))
+-            return fail(why);
++            return stopping.load() ? nullptr : why;
+ 
+-        QElapsedTimer clock;
+-        clock.start();
+         pacing::Trace trace("capture");
+-        qint64 next = 0;
+-        while (!stopping.load())
++        qint64 previewAt = 0;
++        while (true)
+         {
+-            const auto wait = next - clock.nsecsElapsed() / 1000;
+-            if (wait > 0)
+-                QThread::usleep(static_cast<unsigned long>(wait));
++            const auto request = nextTurn(previewAt);
+             if (stopping.load())
+-                break;
+-            const auto start = clock.nsecsElapsed() / 1000;
+-            const auto late = next ? std::max<qint64>(0, start - next) : 0;
+-            next = pacing::advanceFrameDeadline(next, start);
++                return nullptr;
++            struct Turn {
++                Impl& impl;
++                quint64 request;
++                ~Turn() { impl.finishTurn(request); }
++            } turn{*this, request};
++            const bool wanted = request != served; // only this thread changes served
+             if (crop)
+             {
+                 QRect region;
+@@ -350,19 +414,18 @@ struct NativeCapture::Impl : QThread {
+             QImage image;
+             DisplayReader::Timing timing;
+             const char* error = nullptr;
+-            const auto status = reader.read(image, timing, error);
++            const auto status = reader.read(image, timing, error, wanted ? 0 : 16);
+             if (status == DisplayReader::Status::NoChange)
+                 continue;
+             if (status == DisplayReader::Status::Failed)
+-            {
+-                fail(error);
+-                break;
+-            }
+-            if (!stopping.load())
+-                publish(std::move(image));
++                return error;
++            if (stopping.load())
++                return nullptr;
++            everWorked = true;
++            publish(std::move(image));
+             if (trace.enabled())
+                 trace.add(QString("event=capture at_us=%1 acquired_us=%2 acquire_us=%3 "
+-                                  "release_us=%4 scale_us=%5 map_us=%6 copy_us=%7 wake_late_us=%8 "
++                                  "release_us=%4 scale_us=%5 map_us=%6 copy_us=%7 wanted=%8 "
+                                   "accumulated=%9")
+                               .arg(pacing::nowUs())
+                               .arg(timing.acquired)
+@@ -371,7 +434,7 @@ struct NativeCapture::Impl : QThread {
+                               .arg(timing.scaled - timing.released)
+                               .arg(timing.mappedAt - timing.scaled)
+                               .arg(pacing::nowUs() - timing.mappedAt)
+-                              .arg(late)
++                              .arg(wanted)
+                               .arg(timing.accumulatedFrames)
+                               .toUtf8());
+         }
+@@ -382,9 +445,15 @@ NativeCapture::NativeCapture() : impl_(std::make_unique<Impl>()) {}
+ NativeCapture::~NativeCapture() { stop(); }
+ void NativeCapture::stop()
+ {
+-    impl_->stopping.store(true);
++    {
++        std::lock_guard lock(impl_->mutex);
++        impl_->stopping.store(true);
++        impl_->wake.notify_all();
++        impl_->answered.notify_all();
++    }
+     impl_->wait();
+ }
++void NativeCapture::captureNow(int timeoutMs) { impl_->captureNow(timeoutMs); }
+ void NativeCapture::start(const QString& device, std::function<void(QImage)> frame,
+                           std::function<void(QString)> error, Crop crop)
+ {
+@@ -394,6 +463,6 @@ void NativeCapture::start(const QString& device, std::function<void(QImage)> fra
+     impl_->publish = std::move(frame);
+     impl_->failure = std::move(error);
+     impl_->stopping.store(false);
+-    impl_->start();
++    impl_->start(QThread::TimeCriticalPriority);
+ }
+ } // namespace video
+diff --git a/src/video/native_capture.h b/src/video/native_capture.h
+index 52b0b5b..dd907d8 100644
+--- a/src/video/native_capture.h
++++ b/src/video/native_capture.h
+@@ -16,6 +16,9 @@ class NativeCapture {
+     void start(const QString& device, std::function<void(QImage)> frame,
+                std::function<void(QString)> error, Crop crop = {});
+     void stop();
++    // Captures the display right now and waits until that is done; for the stream. Between such
++    // requests the display is captured 60 times a second for the preview.
++    void captureNow(int timeoutMs);
+ 
+   private:
+     struct Impl;
+diff --git a/src/video/picture_cost.h b/src/video/picture_cost.h
+new file mode 100644
+index 0000000..bd05bcd
+--- /dev/null
++++ b/src/video/picture_cost.h
+@@ -0,0 +1,39 @@
++#pragma once
++#include "common/video_profile.h"
++#include <algorithm>
++#include <cstdint>
++#include <cstdlib>
++#include <emmintrin.h>
++
++namespace video {
++// How much new there is in a picture, per pixel, before it is encoded. Each block counts with the
++// cheaper of the encoder's two ways to describe it: what changed since the picture before, or what is
++// in it (how much neighbouring pixels differ). Takes about 0.1 ms.
++inline double pictureCost(const std::uint8_t* now, const std::uint8_t* before)
++{
++    constexpr int W = toffee::video::WIDTH, H = toffee::video::HEIGHT;
++    const auto difference = [](const std::uint8_t* a, const std::uint8_t* b) {
++        const __m128i sums =
++            _mm_sad_epu8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a)),
++                         _mm_loadu_si128(reinterpret_cast<const __m128i*>(b)));
++        return _mm_cvtsi128_si32(sums) + _mm_extract_epi16(sums, 4);
++    };
++    std::int64_t total = 0;
++    for (int y = 0; y < H; y += 16)
++        for (int x = 0; x < W; x += 16)
++        {
++            int changed = 0, detail = 0;
++            for (int row = y; row < y + 16; ++row)
++            {
++                const auto* line = now + row * W + x;
++                changed += difference(line, before + row * W + x);
++                if (x)
++                    detail += difference(line, line - 1);
++                if (row)
++                    detail += difference(line, line - W);
++            }
++            total += std::min(changed, detail / 2);
++        }
++    return double(total) / (W * H);
++}
++} // namespace video
+diff --git a/tests/bridge_protocol_test.cpp b/tests/bridge_protocol_test.cpp
+index 1bebfe0..f6dda89 100644
+--- a/tests/bridge_protocol_test.cpp
++++ b/tests/bridge_protocol_test.cpp
+@@ -4,6 +4,7 @@
+ #include "picture_ring.h"   // firmware/src/transport
+ #include "record_parser.h" // firmware/src/transport
+ #include "stream/bridge_decoder.h"
++#include "stream/capture_steering.h"
+ #include <algorithm>
+ #include <cstdio>
+ #include <string>
+@@ -207,6 +208,105 @@ void pictureRing()
+         CHECK(picture_ring_place(&ring, 10) == long(10 * i));
+     CHECK(picture_ring_place(&ring, 1) == -1);
+ }
++
++// A bridge with one turn per period, and a PC that captures, encodes and sends with some delay.
++struct SteeringRun {
++    double averageLag = 0; // from capture to turn, over the last 600 pictures
++    std::int64_t medianLag = 0;
++    int misses = 0;        // turns without a picture, over the last 600 turns
++};
++bool neverFull(int) { return false; }
++template <class Delay, class Full = bool (*)(int)>
++SteeringRun steer(std::int64_t phase, int pictures, Delay&& delay, Full&& full = neverFull)
++{
++    constexpr std::int64_t Period = stream::CaptureSteering::Period, Grace = 1000;
++    stream::CaptureSteering steering;
++    std::int64_t capture = phase, turn = 0, arrived = 0;
++    std::vector<std::int64_t> shifts(std::size_t(pictures) + 8, 0);
++    std::vector<std::int64_t> lags, turns;
++    for (int i = 0; i < pictures; ++i)
++    {
++        capture += Period + shifts[std::size_t(i)];
++        // With three pictures under way, the PC waits for the oldest before it sends a new one.
++        while (i >= 3 && capture < turns[std::size_t(i - 3)])
++            capture += Period;
++        arrived = std::max(arrived, capture + delay(i)); // one after another
++        steering.sent(i, arrived - capture, full(i));
++        turn += Period;
++        while (arrived > turn + Grace)
++            turn += Period; // no picture for this turn
++        // The answer comes after the turn, when the next picture or two are already on their way.
++        const int next = i + 1 + int((turn - capture) / Period) + 1;
++        shifts[std::size_t(std::min(next, pictures + 7))] +=
++            steering.correction(i, turn - arrived, next - 1);
++        lags.push_back(turn - capture);
++        turns.push_back(turn);
++    }
++    SteeringRun result;
++    for (std::size_t i = lags.size() - 600; i < lags.size(); ++i)
++    {
++        result.averageLag += double(lags[i]) / 600;
++        result.misses += int((turns[i] - turns[i - 1]) / Period) - 1;
++    }
++    std::nth_element(lags.end() - 600, lags.end() - 300, lags.end());
++    result.medianLag = *(lags.end() - 300);
++    return result;
++}
++
++void steering()
++{
++    constexpr std::int64_t Period = stream::CaptureSteering::Period;
++    // Whatever the starting point, pictures end up 2.5 ms before their turn and none is missed.
++    for (std::int64_t phase = 0; phase < Period; phase += 501)
++    {
++        const auto run = steer(phase, 1500, [](int) { return 4000; });
++        CHECK(run.averageLag > 6300 && run.averageLag < 7000);
++        CHECK(run.misses == 0);
++    }
++    // A stall leaves pictures queued at the bridge. That must not become lasting lag.
++    for (const int stall : {5000, 20000, 45000, 200000})
++    {
++        const auto run = steer(3000, 1500, [stall](int i) { return i == 700 ? 4000 + stall : 4000; });
++        CHECK(run.averageLag < 7600);
++        if (run.averageLag >= 7600)
++            std::printf("stall of %d us: %.0f us\n", stall, run.averageLag);
++        CHECK(run.misses == 0);
++    }
++    // Full pictures take long and miss their turn. That must not make the others wait longer...
++    const auto slowFulls = [](int i) { return i % 60 == 30 ? 9000 : 4000; };
++    const auto known = steer(0, 6000, slowFulls, [](int i) { return i % 60 == 30; });
++    // The others stay at 6.5 ms; a full one and the three behind it each lose one turn, the
++    // time until an ordinary picture has shown how many turns were lost.
++    CHECK(known.medianLag < 6700);
++    CHECK(known.averageLag < 6500 + 4 * Period / 60 + 200);
++    // ...but the same misses without that excuse must.
++    const auto unknown = steer(0, 6000, slowFulls);
++    CHECK(unknown.averageLag > known.averageLag + 700);
++    std::printf("steering: a slow full picture every second gives %.1f ms (median %.1f), "
++                "or %.1f ms (median %.1f) if not told\n",
++                known.averageLag / 1000, double(known.medianLag) / 1000, unknown.averageLag / 1000,
++                double(unknown.medianLag) / 1000);
++    // So must a burst of hiccups that no safety distance could cover. (One second in the middle, 30 ms.)
++    const auto burst = steer(0, 2400, [](int i) { return i >= 1200 && i < 1260 && i % 4 == 0 ? 34000 : 4000; });
++    CHECK(burst.medianLag < 6700 && burst.misses == 0);
++    // Several full pictures in a row, as when the GamePad was just switched on.
++    const auto busyStart = [](int i) { return i >= 300 && i < 360 && i % 3 == 0; };
++    const auto start = steer(0, 1200, [&](int i) { return busyStart(i) ? 9000 : 4000; }, busyStart);
++    CHECK(start.medianLag < 6700 && start.misses == 0);
++    std::printf("steering: %.1f ms after a burst of hiccups, %.1f ms after many full pictures\n",
++                double(burst.medianLag) / 1000, double(start.medianLag) / 1000);
++    // Uneven delays: mostly 3-5 ms, and 9 ms now and then.
++    unsigned random = 1;
++    const auto run = steer(0, 6000, [&random](int) {
++        random = random * 1103515245u + 12345u;
++        const unsigned dice = (random >> 16) % 1000;
++        return std::int64_t(dice < 5 ? 9000 : 3000 + dice * 2);
++    });
++    CHECK(run.averageLag < 13000);
++    CHECK(run.misses <= 3);
++    std::printf("steering: uneven delays give %.1f ms from capture to turn, %d misses in 10 s\n",
++                run.averageLag / 1000, run.misses);
++}
+ } // namespace
+ 
+ int main()
+@@ -221,6 +321,7 @@ int main()
+     impossibleHeadersAreText();
+     firmwareParser();
+     pictureRing();
++    steering();
+     if (test::failures)
+     {
+         std::fprintf(stderr, "%d check(s) failed\n", test::failures);

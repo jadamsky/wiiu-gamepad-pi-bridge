@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-3.0-only
+[Unit]
+Description=Wii U access point for the GamePad
+ConditionPathExists=/var/lib/padbridge/pairing.json
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/local/lib/padbridge/padap.py run
+Restart=always
+RestartSec=3
+KillMode=mixed
+TimeoutStopSec=8
+
+[Install]
+WantedBy=multi-user.target

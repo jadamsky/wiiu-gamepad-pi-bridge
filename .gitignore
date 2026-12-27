@@ -1,0 +1,9 @@
+# Upstream copies: see docs/VENDOR.md for the exact versions
+/vendor/
+/pc/toffee/
+# Your own addresses: see local.env.example
+/local.env
+build/
+__pycache__/
+*.pyc
+*.drh

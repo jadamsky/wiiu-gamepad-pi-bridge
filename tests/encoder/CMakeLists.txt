@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Builds only Toffee's GamePad video encoder, without Qt, for making test streams.
+cmake_minimum_required(VERSION 3.22)
+project(gamepad_encoder C CXX)
+set(TOFFEE "${CMAKE_CURRENT_SOURCE_DIR}/../../pc/toffee")
+# Toffee's cmake files find everything from CMAKE_CURRENT_SOURCE_DIR.
+set(CMAKE_CURRENT_SOURCE_DIR "${TOFFEE}")
+set(CMAKE_MODULE_PATH "${TOFFEE}")
+list(APPEND CMAKE_PREFIX_PATH "${TOFFEE}")
+include("${TOFFEE}/cmake/ApplyPatch.cmake")
+file(READ "${TOFFEE}/cmake/X264.cmake" _x264)
+string(REPLACE "include(cmake/ApplyPatch.cmake)" "" _x264 "${_x264}")
+file(WRITE "${CMAKE_BINARY_DIR}/X264.cmake" "${_x264}")
+include("${CMAKE_BINARY_DIR}/X264.cmake")
+add_executable(encoder "${TOFFEE}/src/encoder/live_encoder.cpp")
+target_compile_features(encoder PRIVATE cxx_std_17)
+target_include_directories(encoder PRIVATE "${TOFFEE}/src")
+target_link_libraries(encoder PRIVATE x264 winpthread)
+target_compile_options(encoder PRIVATE -O2)
+target_link_options(encoder PRIVATE -static)

@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: GPL-3.0-only
+[Unit]
+Description=Pairs a GamePad when the PC asks for it
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/padbridge/padap.py pair requested
+TimeoutStartSec=300
